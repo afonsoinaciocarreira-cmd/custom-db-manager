@@ -173,7 +173,7 @@ mkdir -p "$HOME/custom-db-manager"
 cd "$HOME/custom-db-manager"
 
 curl -fL \
-  'https://raw.githubusercontent.com/afonsoinaciocarreira-cmd/custom-db-manager/refs/tags/v1.0.1/realises/v1.0.1/customdb.sh' \
+  'https://raw.githubusercontent.com/afonsoinaciocarreira-cmd/custom-db-manager/refs/tags/v1.0.1/releases/v1.0.1/customdb.sh' \
   -o customdb.sh
 
 chmod 700 customdb.sh
@@ -659,14 +659,14 @@ This documentation describes the controls implemented in the v1.0.1 source. It i
 
 - **Release:** `v1.0.1`
 - **Release title:** `Custom DB Manager v1.0.1 — Portable Data Interchange Edition`
-- **Release directory:** `realises/v1.0.1/`
+- **Release directory:** `releases/v1.0.1/`
 - **Main executable:** `customdb.sh`
 - **Runtime:** Bash + embedded Python
 - **License:** MIT (subject to the repository's `LICENSE` file)
 
 Project repository: <https://github.com/afonsoinaciocarreira-cmd/custom-db-manager>
 
-Versioned source path: <https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/tree/v1.0.1/realises/v1.0.1>
+Versioned source path: <https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/tree/v1.0.1/releases/v1.0.1>
 
 ---
 
