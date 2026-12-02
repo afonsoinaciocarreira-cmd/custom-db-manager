@@ -1,5 +1,5 @@
-# * export-ignore
+* export-ignore
 
-# releases -export-ignore
-# releases/v1.0.2 -export-ignore
-# releases/v1.0.2/** -export-ignore
+releases -export-ignore
+releases/v1.0.2 -export-ignore
+releases/v1.0.2/** -export-ignore
