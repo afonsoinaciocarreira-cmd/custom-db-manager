@@ -3,7 +3,7 @@
 **Security and deployment guidance**  
 **Software version reviewed:** 1.0.1  
 **Reviewed format:** single Bash file with embedded Python code  
-**Release directory:** `realises/v1.0.1/`  
+**Release directory:** `releases/v1.0.1/`  
 **Primary source file:** `customdb.sh`
 
 This document describes security-relevant behaviour present in the v1.0.1 source and establishes operational recommendations. It is not an independent penetration test, cryptographic audit, certification, regulatory-compliance declaration, or guarantee that the software is free of vulnerabilities.
