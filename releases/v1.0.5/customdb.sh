@@ -1,0 +1,7540 @@
+#!/usr/bin/env bash
+# ============================================================================
+# CUSTOM DB MANAGER CLI - Version 1.0.5 (single-file unified edition)
+# Bash CLI + embedded Python service layer. No external .py module is required.
+# ============================================================================
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+GRAY='\033[0;90m'
+BOLD='\033[1m'
+NC='\033[0m'
+readonly APP_VERSION="1.0.5"
+
+CURRENT_DB="none"
+HOST=$(hostname 2>/dev/null || echo "localhost")
+SCRIPT_FILE=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+
+# Python code is embedded below this Bash program and extracted directly from
+# this same file. The delivered application is therefore one self-contained
+# .sh file; API and backup child processes relaunch this file as well.
+_dbm_python() {
+    DB_MANAGER_SCRIPT="$SCRIPT_FILE" python3 - "$@" < <(
+        sed -n '/^#__DBM_PYTHON_BEGIN__$/,/^#__DBM_PYTHON_END__$/p' "$SCRIPT_FILE" | sed '1d;$d'
+    )
+}
+
+clear() {
+    if [ -t 1 ]; then printf '\033[H\033[2J\033[3J'; fi
+    printf '%b' "${CYAN}==================================================${NC}\n"
+    printf '%b' "${BOLD}        CUSTOM DB MANAGER CLI - Version ${APP_VERSION}   ${NC}\n"
+    printf '%b' "${CYAN}==================================================${NC}\n"
+    printf '%b' " Type '${YELLOW}help${NC}' for commands or '${RED}exit${NC}' to quit.\n\n"
+}
+
+show_banner() { clear; }
+
+_cdbm_log() {
+    local tag="$1"; shift
+    printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$tag" "$*"
+}
+
+_cdbm_target() {
+    if [ "$(basename -- "$SCRIPT_FILE")" = "cdbm" ]; then
+        printf '%s' "$SCRIPT_FILE"
+    elif [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        printf '%s' /usr/local/bin/cdbm
+    else
+        printf '%s' "$HOME/.local/bin/cdbm"
+    fi
+}
+
+_cdbm_validate_file() {
+    local file="$1"
+    [ -f "$file" ] || return 1
+    bash -n "$file" || return 1
+    python3 - "$file" <<'PYVALIDATE'
+import ast, pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text(encoding="utf-8")
+a, b = "\n#__DBM_PYTHON_BEGIN__\n", "\n#__DBM_PYTHON_END__\n"
+if s.count(a) != 1 or s.count(b) != 1 or s.index(a) >= s.index(b):
+    raise SystemExit("Embedded Python payload markers are missing or duplicated.")
+payload = s.split(a, 1)[1].split(b, 1)[0]
+ast.parse(payload)
+m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', payload, re.M)
+if not m:
+    raise SystemExit("APP_VERSION could not be read from the embedded payload.")
+PYVALIDATE
+}
+
+_cdbm_path_add() {
+    local target_dir="$1"
+    python3 - "$HOME" "$target_dir" <<'PYPATHADD'
+from pathlib import Path
+import sys
+home, directory = Path(sys.argv[1]), sys.argv[2]
+start, end = "# >>> Custom DB Manager PATH >>>", "# <<< Custom DB Manager PATH <<<"
+block = f'{start}\ncase ":$PATH:" in *":{directory}:"*) ;; *) export PATH="{directory}:$PATH" ;; esac\n{end}\n'
+def re_path_exported(text, directory):
+    return any(line.lstrip().startswith("export PATH=") and directory in line for line in text.splitlines())
+for name in (".bashrc", ".zshrc", ".profile"):
+    path = home / name
+    try:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+    except OSError:
+        continue
+    if directory in text and re_path_exported(text, directory):
+        continue
+    if start in text and end in text:
+        before, tail = text.split(start, 1)
+        _, after = tail.split(end, 1)
+        text = before.rstrip() + "\n" + after.lstrip("\n")
+    text = text.rstrip() + ("\n\n" if text.strip() else "") + block
+    created = not path.exists()
+    path.write_text(text, encoding="utf-8")
+    if created: path.chmod(0o600)
+PYPATHADD
+}
+
+_cdbm_path_remove() {
+    python3 - "$HOME" <<'PYPATHREMOVE'
+from pathlib import Path
+import sys
+home = Path(sys.argv[1])
+start, end = "# >>> Custom DB Manager PATH >>>", "# <<< Custom DB Manager PATH <<<"
+for name in (".bashrc", ".zshrc", ".profile"):
+    path = home / name
+    if not path.is_file():
+        continue
+    try: text = path.read_text(encoding="utf-8")
+    except OSError: continue
+    changed = False
+    while start in text and end in text:
+        before, tail = text.split(start, 1)
+        _, after = tail.split(end, 1)
+        text = before.rstrip() + "\n" + after.lstrip("\n")
+        changed = True
+    if changed: path.write_text(text, encoding="utf-8")
+PYPATHREMOVE
+}
+
+_cdbm_copy_binary() {
+    local source="$1" target="$2" tmp
+    mkdir -p "$(dirname -- "$target")" || return 1
+    tmp=$(mktemp "${target}.tmp.XXXXXX") || return 1
+    if ! cp -- "$source" "$tmp"; then rm -f -- "$tmp"; return 1; fi
+    chmod 0755 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if ! _cdbm_validate_file "$tmp"; then rm -f -- "$tmp"; return 1; fi
+    mv -f -- "$tmp" "$target"
+    chmod 0755 "$target"
+}
+
+_cdbm_latest_release() {
+    local api='https://api.github.com/repos/afonsoinaciocarreira-cmd/custom-db-manager/releases/latest' payload
+    if command -v curl >/dev/null 2>&1; then
+        payload=$(curl -fsSL --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' -H 'User-Agent: Custom-DB-Manager' "$api") || return 1
+    else
+        payload=$(python3 - "$api" <<'PYFETCH'
+import sys, urllib.request
+req=urllib.request.Request(sys.argv[1], headers={"Accept":"application/vnd.github+json", "User-Agent":"Custom-DB-Manager"})
+with urllib.request.urlopen(req, timeout=30) as r: sys.stdout.write(r.read().decode("utf-8"))
+PYFETCH
+) || return 1
+    fi
+    printf '%s' "$payload" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name", ""))'
+}
+
+_cdbm_update() {
+    local tag latest current target url tmp remote_version
+    _cdbm_log UPDATE 'Querying the latest published GitHub release.'
+    tag=$(_cdbm_latest_release) || { _cdbm_log UPDATE 'Unable to query the latest GitHub release.'; return 1; }
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { _cdbm_log UPDATE "Invalid latest release tag: $tag"; return 1; }
+    current=$(sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*["'"'"']\([^"'"'"']*\)["'"'"'].*/\1/p' <(sed -n '/^#__DBM_PYTHON_BEGIN__$/,/^#__DBM_PYTHON_END__$/p' "$SCRIPT_FILE" | sed '1d;$d') | head -n1)
+    latest="${tag#v}"
+    if ! python3 - "$current" "$latest" <<'PYVER'
+import re,sys
+p=lambda s: tuple(int(x) for x in s.split(".")) if re.fullmatch(r"\d+\.\d+\.\d+", s) else None
+c,l=map(p,sys.argv[1:])
+raise SystemExit(0 if c and l and l>c else 1)
+PYVER
+    then
+        _cdbm_log UPDATE "Installed version $current is already current or newer than $tag."
+        return 0
+    fi
+    target=$(_cdbm_target)
+    url="https://raw.githubusercontent.com/afonsoinaciocarreira-cmd/custom-db-manager/refs/heads/main/releases/${tag}/customdb.sh"
+    mkdir -p "$(dirname -- "$target")" || return 1
+    tmp=$(mktemp "${target}.update.XXXXXX") || return 1
+    _cdbm_log UPDATE "Downloading release $tag from GitHub."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 180 "$url" -o "$tmp" || { rm -f "$tmp"; _cdbm_log UPDATE 'Download failed.'; return 1; }
+    else
+        python3 - "$url" "$tmp" <<'PYDOWNLOAD'
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=180) as r, open(sys.argv[2], "wb") as f: f.write(r.read())
+PYDOWNLOAD
+        [ "$?" -eq 0 ] || { rm -f "$tmp"; return 1; }
+    fi
+    _cdbm_log UPDATE 'Validating Bash syntax and embedded Python payload integrity.'
+    if ! _cdbm_validate_file "$tmp"; then rm -f "$tmp"; _cdbm_log UPDATE 'Downloaded release failed validation.'; return 1; fi
+    remote_version=$(sed -n '/^#__DBM_PYTHON_BEGIN__$/,/^#__DBM_PYTHON_END__$/p' "$tmp" | sed '1d;$d' | sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*["'"'"']\([^"'"'"']*\)["'"'"'].*/\1/p' | head -n1)
+    [ "$remote_version" = "$latest" ] || { rm -f "$tmp"; _cdbm_log UPDATE "Tag/version mismatch: $tag contains $remote_version."; return 1; }
+    _cdbm_log UPDATE 'Setting executable permissions and atomically replacing the installed binary.'
+    chmod 0755 "$tmp" && mv -f -- "$tmp" "$target" && chmod 0755 "$target" || { rm -f "$tmp"; return 1; }
+    _cdbm_validate_file "$target" || { _cdbm_log UPDATE 'Post-install integrity verification failed.'; return 1; }
+    _cdbm_log UPDATE "Installed and verified $tag at $target."
+}
+
+_cdbm_lifecycle() {
+    local action="$1" target tag_dir
+    case "$action" in
+        --install) tag_dir=INSTALL ;;
+        --update) tag_dir=UPDATE ;;
+        --repair) tag_dir=REPAIR ;;
+        --uninstall) tag_dir=UNINSTALL ;;
+        *) return 2 ;;
+    esac
+    show_banner
+    _cdbm_log "$tag_dir" 'Checking prerequisites and managed process state.'
+    if ! command -v python3 >/dev/null 2>&1; then _cdbm_log "$tag_dir" 'Python 3 is required.'; return 1; fi
+    if ! _dbm_python --lifecycle-check; then
+        _cdbm_log "$tag_dir" 'Lifecycle operation blocked while managed API or backup processes are active.'
+        return 1
+    fi
+    target=$(_cdbm_target)
+    case "$action" in
+        --install)
+            _cdbm_log INSTALL "Validating and copying the executable to $target."
+            _cdbm_copy_binary "$SCRIPT_FILE" "$target" || { _cdbm_log INSTALL 'Installation failed validation or replacement.'; return 1; }
+            _cdbm_log INSTALL 'Configuring the target binary directory in supported shell startup files.'
+            _cdbm_path_add "$(dirname -- "$target")" || return 1
+            _cdbm_log INSTALL 'Binary permissions set to 0755; shell PATH configuration verified.'
+            _cdbm_log INSTALL 'Installation completed successfully.'
+            ;;
+        --update)
+            _cdbm_update || return 1
+            _cdbm_path_add "$(dirname -- "$target")" || return 1
+            _cdbm_log UPDATE 'Shell PATH configuration verified.'
+            ;;
+        --repair)
+            _cdbm_log REPAIR 'Verifying the source binary and embedded Python payload.'
+            _cdbm_validate_file "$SCRIPT_FILE" || { _cdbm_log REPAIR 'The running source file is invalid; no replacement was made.'; return 1; }
+            _cdbm_log REPAIR 'Restoring the executable atomically and enforcing mode 0755.'
+            _cdbm_copy_binary "$SCRIPT_FILE" "$target" || return 1
+            _cdbm_log REPAIR 'Re-verifying and updating supported shell PATH configuration.'
+            _cdbm_path_add "$(dirname -- "$target")" || return 1
+            _cdbm_validate_file "$target" || { _cdbm_log REPAIR 'Post-repair executable integrity verification failed.'; return 1; }
+            _cdbm_log REPAIR 'Binary, permissions, and PATH configuration repaired.'
+            _dbm_python --auto-repair || { _cdbm_log REPAIR 'Database workspace repair reported an error.'; return 1; }
+            _cdbm_log REPAIR 'Workspace structure and managed runtime permissions verified.'
+            ;;
+        --uninstall)
+            _cdbm_log UNINSTALL "Removing the cdbm binary at $target."
+            if [ -e "$target" ]; then rm -f -- "$target" || return 1; else _cdbm_log UNINSTALL 'No installed cdbm binary was found.'; fi
+            _cdbm_path_remove || return 1
+            _cdbm_log UNINSTALL 'Managed PATH block removed where present; db_manage data was preserved.'
+            ;;
+    esac
+    return 0
+}
+
+# Internal entry point used by API servers and independent backup workers.
+if [ "${1:-}" = "--db-manager-internal" ]; then
+    shift
+    _dbm_python "$@"
+    exit $?
+fi
+
+case "${1:-}" in
+    --install|--update|--repair|--uninstall)
+        [ "$#" -eq 1 ] || { printf '%b\n' "${RED}Error: lifecycle flags must be used alone.${NC}" >&2; exit 2; }
+        _cdbm_lifecycle "$1"
+        exit $?
+        ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%b\n' "${RED}Error: Python 3 is required to run Custom DB Manager.${NC}" >&2
+    exit 1
+fi
+
+umask 077
+mkdir -m 700 -p db_manage/database db_manage/runtime
+chmod 700 db_manage db_manage/database db_manage/runtime 2>/dev/null || true
+set -o history
+HISTSIZE=100000
+HISTFILESIZE=100000
+shopt -s histappend 2>/dev/null || true
+
+show_help() {
+    printf '%b' "\n${CYAN}==================================================${NC}\n"
+    printf '%b' "${BOLD}            DATABASE COMMANDS (HELP)              ${NC}\n"
+    printf '%b' "${CYAN}==================================================${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🌐 API INTERACTION ]${NC}\n"
+    printf '%b' "   ${CYAN}api_status <public|secret>${NC}          ${GRAY}- Check API server status${NC}\n"
+    printf '%b' "   ${CYAN}api_start <public|secret>${NC}           ${GRAY}- Start API server${NC}\n"
+    printf '%b' "   ${CYAN}api_stop <public|secret> [--force]${NC}  ${GRAY}- Stop API server${NC}\n"
+    printf '%b' "   ${CYAN}api_delete <public|secret>${NC}          ${GRAY}- Delete API files${NC}\n"
+    printf '%b' "   ${CYAN}api_request <public|secret> <cmd> [--insecure]${NC}   ${GRAY}- Run CLI command through the API${NC}\n"
+    printf '%b' "   ${CYAN}api_setup <public|secret>${NC}           ${GRAY}- Configure API and remote-access policy${NC}\n"
+    printf '%b' "   ${CYAN}api_edit <public|secret>${NC}            ${GRAY}- Edit API and remote-access policy${NC}\n"
+    printf '%b' "   ${CYAN}api_permissions <perm> <true|false>${NC} ${GRAY}- Manage public API permissions${NC}\n"
+    printf '%b' "   ${CYAN}api_key <add|remove|list> [key]${NC}     ${GRAY}- Manage database API keys${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🔔 WEBHOOK MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}webhook_list${NC}                         ${GRAY}- List registered webhooks${NC}\n"
+    printf '%b' "   ${CYAN}webhook_status <name>${NC}               ${GRAY}- Show configuration and delivery history${NC}\n"
+    printf '%b' "   ${CYAN}webhook_start <name>${NC}                ${GRAY}- Activate a webhook${NC}\n"
+    printf '%b' "   ${CYAN}webhook_stop <name>${NC}                 ${GRAY}- Pause a webhook${NC}\n"
+    printf '%b' "   ${CYAN}webhook_delete <name>${NC}               ${GRAY}- Remove a webhook${NC}\n"
+    printf '%b' "   ${CYAN}webhook_test <name>${NC}                 ${GRAY}- Send a signed test event${NC}\n"
+    printf '%b' "   ${CYAN}webhook_setup${NC}                       ${GRAY}- Register a webhook destination${NC}\n"
+    printf '%b' "   ${CYAN}webhook_edit <name>${NC}                 ${GRAY}- Edit a registered webhook${NC}\n"
+    printf '%b' "   ${CYAN}webhook_configs <name> [key] [value]${NC} ${GRAY}- Inspect or configure a webhook${NC}\n"
+    printf '%b' "   ${CYAN}webhook_secret <add|remove|list> [key]${NC} ${GRAY}- Manage HMAC signing secrets${NC}\n"
+    printf '%b' "   ${CYAN}webhook_events <event> <true|false>${NC} ${GRAY}- Enable or disable an event${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🔗 CONNECTION MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}conn_status <name>${NC}                  ${GRAY}- Check external API status and latency${NC}\n"
+    printf '%b' "   ${CYAN}conn_delete <name>${NC}                  ${GRAY}- Remove an external connection${NC}\n"
+    printf '%b' "   ${CYAN}conn_test <name>${NC}                    ${GRAY}- Test endpoint URL and authorization${NC}\n"
+    printf '%b' "   ${CYAN}conn_setup${NC}                          ${GRAY}- Register an external database API${NC}\n"
+    printf '%b' "   ${CYAN}conn_edit <name>${NC}                    ${GRAY}- Edit URL or authorization file${NC}\n"
+    printf '%b' "   ${CYAN}conn_configs <name> [key] [value]${NC}   ${GRAY}- Inspect or configure a connection${NC}\n"
+    printf '%b' "   ${CYAN}conn_list${NC}                           ${GRAY}- List registered external connections${NC}\n"
+    printf '%b' "   ${CYAN}conn_secret <add|remove|list> [key]${NC} ${GRAY}- Manage external connection secrets${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🧩 ADDON MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}addon_list [--available] [--json]${NC}  ${GRAY}- List installed addons or inspect the official catalog${NC}\n"
+    printf '%b' "   ${CYAN}addon_status <name>${NC}               ${GRAY}- Show addon metadata, integrity, configuration, and worker status${NC}\n"
+    printf '%b' "   ${CYAN}addon_start <name>${NC}                ${GRAY}- Start a managed addon worker${NC}\n"
+    printf '%b' "   ${CYAN}addon_stop <name>${NC}                 ${GRAY}- Stop a managed addon worker${NC}\n"
+    printf '%b' "   ${CYAN}addon_delete <name>${NC}               ${GRAY}- Delete an addon package, state, and secrets${NC}\n"
+    printf '%b' "   ${CYAN}addon_install <name|path|url>${NC}     ${GRAY}- Install or update an official or custom addon${NC}\n"
+    printf '%b' "   ${CYAN}addon_enable <name>${NC}               ${GRAY}- Enable a registered addon${NC}\n"
+    printf '%b' "   ${CYAN}addon_disable <name>${NC}              ${GRAY}- Disable an addon and stop its worker${NC}\n"
+    printf '%b' "   ${CYAN}addon_configs <name> [key] [value]${NC} ${GRAY}- Inspect or update addon configuration${NC}\n"
+    printf '%b' "   ${CYAN}addon_secret <name> <add|remove|list> [key]${NC} ${GRAY}- Manage encrypted addon credentials${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 📂 DATABASE MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}create_database <name>${NC}              ${GRAY}- Create a new database${NC}\n"
+    printf '%b' "   ${CYAN}drop_database <name>${NC}                ${GRAY}- Delete a database${NC}\n"
+    printf '%b' "   ${CYAN}rename_database <name> <newname>${NC}    ${GRAY}- Rename a database${NC}\n"
+    printf '%b' "   ${CYAN}show_databases${NC}                      ${GRAY}- List all databases${NC}\n"
+    printf '%b' "   ${CYAN}describe <name>${NC}                     ${GRAY}- Show database metadata and table metrics${NC}\n"
+    printf '%b' "   ${CYAN}dump_db${NC}                             ${GRAY}- Show full database dump${NC}\n"
+    printf '%b' "   ${CYAN}use <name>${NC}                          ${GRAY}- Select active database${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🗄 TABLE MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}create_table <name[,name...]>${NC}      ${GRAY}- Create one or more tables${NC}\n"
+    printf '%b' "   ${CYAN}drop_table <name[,name...]>${NC}        ${GRAY}- Delete one or more tables${NC}\n"
+    printf '%b' "   ${CYAN}rename_table <name> <newname>${NC}       ${GRAY}- Rename a table${NC}\n"
+    printf '%b' "   ${CYAN}show_tables [table[,table...]]${NC}      ${GRAY}- List tables or show table data${NC}\n"
+    printf '%b' "   ${CYAN}create_column <table[,table...]> <column[,column...]>${NC} ${GRAY}- Add columns to multiple tables${NC}\n"
+    printf '%b' "   ${CYAN}drop_column <table[,table...]> <column[,column...]>${NC}   ${GRAY}- Remove columns from multiple tables${NC}\n"
+    printf '%b' "   ${CYAN}rename_column <table> <old> <new>${NC}   ${GRAY}- Rename a column${NC}\n"
+    printf '%b' "   ${CYAN}show_columns <table[,table...]>${NC}     ${GRAY}- List columns for one or more tables${NC}\n\n"
+    printf '%b' " ${YELLOW}[ ⚡ DATA OPERATIONS ]${NC}\n"
+    printf '%b' "   ${CYAN}insert_into <table[,table...]> <column> \"<value>\" [<column> \"<value>\"]${NC} ${GRAY}- Append data${NC}\n"
+    printf '%b' "   ${CYAN}select_from <table[,table...]> [--where=column=value] [--order-by=column] [--desc] [--limit=N] [--offset=N]${NC} ${GRAY}- Query one or more tables${NC}\n"
+    printf '%b' "   ${CYAN}search <table[,table...]> <column> \"<value>\"${NC} ${GRAY}- Search records${NC}\n"
+    printf '%b' "   ${CYAN}index <table> <on|off|rebuild|status>${NC} ${GRAY}- Manage the table index${NC}\n"
+    printf '%b' "   ${CYAN}update <table[,table...]> <column> <old> <new>${NC} ${GRAY}- Update records${NC}\n"
+    printf '%b' "   ${CYAN}delete_from <table[,table...]>${NC}       ${GRAY}- Delete all records${NC}\n"
+    printf '%b' "   ${CYAN}delete_record <table[,table...]> <column> <val>${NC} ${GRAY}- Delete matching records${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 📦 BACKUP MANAGEMENT ]${NC}\n"
+    printf '%b' "   ${CYAN}backup <name> [--force]${NC}             ${GRAY}- Create a database backup${NC}\n"
+    printf '%b' "   ${CYAN}backups${NC}                             ${GRAY}- List backups${NC}\n"
+    printf '%b' "   ${CYAN}backup_restore <name> [--force]${NC}     ${GRAY}- Restore a backup${NC}\n"
+    printf '%b' "   ${CYAN}backup_delete <name> [--force]${NC}      ${GRAY}- Delete a backup${NC}\n"
+    printf '%b' "   ${CYAN}backup_schedule <func> <true|false> <interval>${NC} ${GRAY}- Schedule backup functions${NC}\n"
+    printf '%b' "   ${CYAN}backup_configs <key> <value>${NC}        ${GRAY}- Show or configure backup features${NC}\n\n"
+    printf '%b' " ${YELLOW}[ 🛠 SYSTEM ]${NC}\n"
+    printf '%b' "   ${CYAN}system_terminate [--force]${NC}          ${GRAY}- Stop processes and reset db_manage${NC}\n"
+    printf '%b' "   ${CYAN}system_process [kill <managed-process>]${NC} ${GRAY}- List or terminate managed processes${NC}\n"
+    printf '%b' "   ${CYAN}storage_usage [--db=<name>] [--table=<name>] [--column=<name>] [--row=<id>] [--files-only|--summary|--json]${NC} ${GRAY}- Inspect exact project and database storage usage${NC}\n"
+    printf '%b' "   ${CYAN}import <path> [--dry-run]${NC}           ${GRAY}- Import supported data files${NC}\n"
+    printf '%b' "   ${CYAN}export [path] [--format json|csv]${NC}   ${GRAY}- Export the active database${NC}\n"
+    printf '%b' "   ${CYAN}clear${NC}                               ${GRAY}- Clear screen${NC}\n"
+    printf '%b' "   ${CYAN}help${NC}                                ${GRAY}- Show this help menu${NC}\n"
+    printf '%b' "   ${CYAN}exit / quit${NC}                         ${GRAY}- Exit application${NC}\n\n"
+    printf '%b' "${CYAN}==================================================${NC}\n\n"
+}
+
+
+history_file_for_db() {
+    if [ "$CURRENT_DB" = "none" ]; then
+        printf '%s' "db_manage/runtime/.cli_history"
+    else
+        printf '%s' "db_manage/database/$CURRENT_DB/.cli_history"
+    fi
+}
+
+load_database_history() {
+    local hf
+    hf=$(history_file_for_db)
+    mkdir -p "$(dirname "$hf")"
+    history -c
+    [ -f "$hf" ] && history -r "$hf"
+    HISTFILE="/dev/null"
+}
+
+save_database_history() {
+    local hf last_entry
+    hf=$(history_file_for_db)
+    mkdir -p "$(dirname "$hf")"
+    last_entry=$(HISTTIMEFORMAT= history 1 2>/dev/null | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]*//')
+    [ "$last_entry" = "$1" ] || history -s "$1"
+    printf '%s\n' "$1" >> "$hf"
+    chmod 600 "$hf" 2>/dev/null || true
+}
+
+is_registered_command_line() {
+    local item command_name seen=0
+    local -a command_items
+    IFS='|' read -r -a command_items <<< "$1"
+    for item in "${command_items[@]}"; do
+        item=$(trim_text "$item")
+        [ -n "$item" ] || continue
+        seen=1
+        command_name="${item%%[[:space:]]*}"
+        if [[ "$command_name" == --conn=* ]]; then
+            [[ "$item" == *" "* ]] || return 1
+            item=$(trim_text "${item#* }")
+            [ -n "$item" ] || return 1
+            command_name="${item%%[[:space:]]*}"
+        fi
+        case "$command_name" in
+            help|clear|exit|quit|use|create_database|drop_database|rename_database|show_databases|describe|dump_db|create_table|drop_table|rename_table|show_tables|create_column|drop_column|rename_column|show_columns|insert_into|select_from|search|index|update|delete_from|delete_record|backup|backups|backup_restore|backup_delete|backup_schedule|backup_configs|api_status|api_start|api_stop|api_delete|api_request|api_setup|api_edit|api_permissions|api_key|webhook_list|webhook_status|webhook_start|webhook_stop|webhook_delete|webhook_test|webhook_setup|webhook_edit|webhook_configs|webhook_secret|webhook_events|conn_status|conn_delete|conn_test|conn_setup|conn_edit|conn_configs|conn_list|conn_secret|addon_list|addon_status|addon_start|addon_stop|addon_delete|addon_install|addon_enable|addon_disable|addon_configs|addon_secret|import|export|system_terminate|system_process|storage_usage)
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    [ "$seen" -eq 1 ]
+}
+
+trim_text() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+if [ "${1:-}" = "--db" ] || [ "${1:-}" = "--exec" ] || [ "${1:-}" = "--json" ]; then
+    _DBM_DB=""
+    _DBM_EXEC=""
+    _DBM_JSON="false"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --db)
+                [ "$#" -ge 2 ] || { printf '%b\n' "${RED}Error: --db requires a database name.${NC}" >&2; exit 2; }
+                _DBM_DB="$2"; shift 2 ;;
+            --exec)
+                [ "$#" -ge 2 ] || { printf '%b\n' "${RED}Error: --exec requires a command string.${NC}" >&2; exit 2; }
+                _DBM_EXEC="$2"; shift 2 ;;
+            --json) _DBM_JSON="true"; shift ;;
+            *) printf '%b\n' "${RED}Error: Unknown option '$1'.${NC}" >&2; exit 2 ;;
+        esac
+    done
+    [ -n "$_DBM_DB" ] || { printf '%b\n' "${RED}Error: --db <name> is required.${NC}" >&2; exit 2; }
+    [ -n "$_DBM_EXEC" ] || { printf '%b\n' "${RED}Error: --exec <command> is required.${NC}" >&2; exit 2; }
+    [ -f "db_manage/database/$_DBM_DB/$_DBM_DB.db" ] || { printf '%b\n' "${RED}Error: Database '$_DBM_DB' does not exist.${NC}" >&2; exit 1; }
+    _dbm_python "$_DBM_DB" "__noninteractive__" "$_DBM_EXEC" "$_DBM_JSON"
+    exit $?
+fi
+
+_dbm_readline_complete() {
+    local left="${READLINE_LINE:0:READLINE_POINT}" right="${READLINE_LINE:READLINE_POINT}" current="" command_name="" candidates="" prefix="" common="" candidate="" db_path="" conn_flag="false" trailing_space="false" word_count=0 new_left=""
+    local -a words=() matches=()
+    read -r -a words <<< "$left"
+    current="${left##* }"
+    if [[ "$left" =~ [[:space:]]$ ]]; then
+        trailing_space="true"
+        current=""
+    fi
+    word_count=${#words[@]}
+    [ "$trailing_space" = "true" ] && ((word_count++))
+    command_name="${words[0]:-}"
+    db_path="db_manage/database/$CURRENT_DB"
+    _dbm_complete_tables() {
+        find "$db_path/tables" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null
+    }
+    _dbm_complete_columns() {
+        local table_list="$1" table file first="true" result=""
+        local -a table_items=()
+        IFS=',' read -r -a table_items <<< "$table_list"
+        for table in "${table_items[@]}"; do
+            table="${table//[[:space:]]/}"
+            file="$db_path/tables/$table/columns"
+            [ -f "$file" ] || return 0
+            if [ "$first" = "true" ]; then
+                result="$(sort -u "$file")"
+                first="false"
+            else
+                result="$(comm -12 <(printf '%s\n' "$result" | sort -u) <(sort -u "$file"))"
+            fi
+        done
+        printf '%s\n' "$result"
+    }
+    _dbm_complete_json_names() {
+        case "$1" in
+            */webhook_secrets.json) _dbm_python --complete-secret-names "$CURRENT_DB" webhook 2>/dev/null ;;
+            */conn_secrets.json) _dbm_python --complete-secret-names "$CURRENT_DB" connection 2>/dev/null ;;
+            *) python3 -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()) if p.exists() else {}; print("\n".join(d.keys()))' "$1" 2>/dev/null ;;
+        esac
+    }
+    _dbm_complete_events() {
+        python3 -c 'import ast,pathlib,sys; s=pathlib.Path(sys.argv[1]).read_text().splitlines(); a=next(i for i,x in enumerate(s) if x=="#__DBM_PYTHON_BEGIN__"); b=next(i for i,x in enumerate(s) if x=="#__DBM_PYTHON_END__"); t=ast.parse("\n".join(s[a+1:b])); n=next(x for x in t.body if isinstance(x,ast.Assign) and any(isinstance(y,ast.Name) and y.id=="WEBHOOK_EVENT_CATALOG" for y in x.targets)); print("\n".join(sorted(x.value for x in ast.walk(n.value) if isinstance(x,ast.Constant) and isinstance(x.value,str))))' "$SCRIPT_FILE" 2>/dev/null
+    }
+    if [[ "$current" == --conn=* ]]; then
+        candidates="$(_dbm_complete_json_names "$db_path/secrets/connections.json")"
+        prefix="${current#--conn=}"
+        conn_flag="true"
+    elif [[ "$command_name" == --conn=* ]]; then
+        if [ "${#words[@]}" -le 1 ] || { [ "${#words[@]}" -eq 2 ] && [ "$trailing_space" != "true" ]; }; then
+            candidates="describe dump_db show_tables show_columns search index rename_table storage_usage create_column drop_column rename_column update import export backup backups backup_restore backup_delete backup_schedule backup_configs api_status api_start webhook_list webhook_status webhook_start webhook_stop webhook_delete webhook_test webhook_configs webhook_events create_table drop_table select_from insert_into delete_from delete_record"
+        else
+            command_name="${words[1]}"
+            words=("${words[@]:1}")
+            word_count=${#words[@]}
+            [ "$trailing_space" = "true" ] && ((word_count++))
+        fi
+    fi
+    if [ "$conn_flag" != "true" ] && [ -z "$candidates" ]; then
+        if [ "$word_count" -le 1 ] && [ "$trailing_space" != "true" ]; then
+            candidates="help clear exit quit use create_database drop_database rename_database show_databases describe dump_db create_table drop_table rename_table show_tables create_column drop_column show_columns rename_column insert_into select_from search index update delete_from delete_record backup backups backup_restore backup_delete backup_schedule backup_configs api_status api_start api_stop api_delete api_request api_setup api_edit api_permissions api_key import export system_terminate system_process storage_usage webhook_list webhook_status webhook_start webhook_stop webhook_delete webhook_test webhook_setup webhook_edit webhook_configs webhook_secret webhook_events conn_status conn_delete conn_test conn_setup conn_edit conn_configs conn_list conn_secret addon_list addon_status addon_start addon_stop addon_delete addon_install addon_enable addon_disable addon_configs addon_secret"
+        else
+            case "$command_name" in
+                use|describe|drop_database|rename_database)
+                    [ "$word_count" -eq 2 ] && candidates="$(find db_manage/database -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)" ;;
+                create_table)
+                    candidates="" ;;
+                drop_table|show_tables|select_from|delete_from|rename_table)
+                    [ "$word_count" -eq 2 ] && candidates="$(_dbm_complete_tables)" ;;
+                create_column|drop_column)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_tables)"
+                    elif [ "$word_count" -eq 3 ]; then candidates="$(_dbm_complete_columns "${words[1]}")"; fi ;;
+                show_columns)
+                    [ "$word_count" -eq 2 ] && candidates="$(_dbm_complete_tables)" ;;
+                rename_column|search|update|delete_record)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_tables)"
+                    elif [ "$word_count" -eq 3 ]; then candidates="$(_dbm_complete_columns "${words[1]}")"; fi ;;
+                insert_into)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_tables)"
+                    elif (( word_count >= 3 && ( (word_count - 2) % 2 == 1 ) )); then candidates="$(_dbm_complete_columns "${words[1]}")"; fi ;;
+                index)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_tables)"
+                    elif [ "$word_count" -eq 3 ]; then candidates="on off rebuild status"; fi ;;
+                storage_usage)
+                    local st_table="" st_db="$CURRENT_DB" st_db_path="db_manage/database/$CURRENT_DB"
+                    for item in "${words[@]}"; do
+                        case "$item" in
+                            --db=*|--database=*) st_db="${item#*=}" ;;
+                            --table=*) st_table="${item#*=}" ;;
+                        esac
+                    done
+                    st_db_path="db_manage/database/$st_db"
+                    if [[ "$current" == --db=* || "$current" == --database=* ]]; then
+                        candidates="$(find db_manage/database -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)"
+                        prefix="${current#*=}"
+                        mapfile -t matches < <(compgen -W "$candidates" -- "$prefix")
+                        candidates=""
+                        for candidate in "${matches[@]}"; do candidates+="${current%%=*}=$candidate "; done
+                        prefix="$current"
+                    elif [[ "$current" == --table=* ]]; then
+                        candidates="$(find "$st_db_path/tables" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)"
+                        prefix="${current#*=}"
+                        mapfile -t matches < <(compgen -W "$candidates" -- "$prefix"); candidates=""
+                        for candidate in "${matches[@]}"; do candidates+="--table=$candidate "; done
+                        prefix="$current"
+                    elif [[ "$current" == --column=* ]]; then
+                        [ -n "$st_table" ] && candidates="$(sort -u "$st_db_path/tables/$st_table/columns" 2>/dev/null)"
+                        prefix="${current#*=}"
+                        mapfile -t matches < <(compgen -W "$candidates" -- "$prefix"); candidates=""
+                        for candidate in "${matches[@]}"; do candidates+="--column=$candidate "; done
+                        prefix="$current"
+                    elif [[ "$current" == --row=* || "$current" == --record=* || "$current" == --line=* ]]; then candidates=""
+                    else candidates="--db= --database= --table= --column= --row= --record= --line= --files-only --summary --json"; fi ;;
+                api_status|api_start|api_stop|api_delete|api_setup|api_edit)
+                    [ "$word_count" -eq 2 ] && candidates="public secret" ;;
+                api_permissions)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(sed -n 's/^\([^=]*\)=.*/\1/p' "$db_path/api/public/permissions.cfg" 2>/dev/null)"
+                    elif [ "$word_count" -eq 3 ]; then candidates="true false"; fi ;;
+                api_key)
+                    if [ "$word_count" -eq 2 ]; then candidates="add remove list"
+                    elif [ "$word_count" -eq 3 ] && [[ "${words[1]}" == remove ]]; then candidates="$(_dbm_python --complete-api-keys "$CURRENT_DB" 2>/dev/null)"; fi ;;
+                webhook_status|webhook_start|webhook_stop|webhook_delete|webhook_test|webhook_configs|webhook_edit)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_json_names "$db_path/secrets/webhooks.json")"
+                    elif [ "$word_count" -eq 3 ] && [[ "$command_name" == webhook_configs ]]; then candidates="url events active secret retries timeout"
+                    elif [ "$word_count" -eq 4 ] && [[ "$command_name" == webhook_configs ]]; then
+                        case "${words[2]}" in
+                            active) candidates="true false" ;;
+                            secret) candidates="$(_dbm_complete_json_names "$db_path/secrets/webhook_secrets.json")" ;;
+                            events) candidates="* database.* table.* column.* index.* record.* data.* backup.* api.* webhook.* conn.* addon.* system.* $(_dbm_complete_events)" ;;
+                            retries) candidates="0 1 2 3" ;;
+                            timeout) candidates="1 5 10 15 30" ;;
+                        esac
+                    fi ;;
+                webhook_secret)
+                    if [ "$word_count" -eq 2 ]; then candidates="add remove list"
+                    elif [ "$word_count" -eq 3 ] && [[ "${words[1]}" == remove ]]; then candidates="$(_dbm_complete_json_names "$db_path/secrets/webhook_secrets.json")"; fi ;;
+                webhook_events)
+                    if [ "$word_count" -eq 2 ]; then candidates="* database.* table.* column.* index.* record.* data.* backup.* api.* webhook.* conn.* addon.* system.* $(_dbm_complete_events)"
+                    elif [ "$word_count" -eq 3 ]; then candidates="true false"; fi ;;
+                conn_status|conn_delete|conn_test|conn_edit|conn_configs)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_complete_json_names "$db_path/secrets/connections.json")"
+                    elif [ "$word_count" -eq 3 ] && [[ "$command_name" == conn_configs ]]; then candidates="url timeout auth_file"; fi ;;
+                conn_secret)
+                    if [ "$word_count" -eq 2 ]; then candidates="add remove list"
+                    elif [ "$word_count" -eq 3 ] && [[ "${words[1]}" == remove ]]; then candidates="$(_dbm_complete_json_names "$db_path/secrets/conn_secrets.json")"; fi ;;
+                addon_status|addon_start|addon_stop|addon_delete|addon_enable|addon_disable|addon_configs|addon_secret)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_python --complete-addons 2>/dev/null)"
+                    elif [ "$word_count" -eq 3 ] && [[ "$command_name" == addon_secret ]]; then candidates="add remove list"
+                    elif [ "$word_count" -eq 3 ] && [[ "$command_name" == addon_configs ]]; then candidates="$(_dbm_python --complete-addon-config-keys "${words[1]}" 2>/dev/null)"
+                    elif [ "$word_count" -eq 4 ] && [[ "$command_name" == addon_secret && "${words[2]}" == remove ]]; then candidates="$(_dbm_python --complete-addon-secret-keys "${words[1]}" 2>/dev/null)"; fi ;;
+                addon_list) [ "$word_count" -eq 2 ] && candidates="--available --json" ;;
+                addon_install)
+                    if [ "$word_count" -eq 2 ]; then candidates="$(_dbm_python --complete-addon-install 2>/dev/null) $(compgen -f -- "$current")"; fi ;;
+                backup_restore|backup_delete)
+                    [ "$word_count" -eq 2 ] && candidates="$(find "$db_path/backups" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null | sed -E 's/\.(tar\.gz|tar)(\.enc)?$//')" ;;
+                backup_schedule)
+                    if [ "$word_count" -eq 2 ]; then candidates="backup backup_delete"
+                    elif [ "$word_count" -eq 3 ]; then candidates="true false"; fi ;;
+                backup_configs)
+                    [ "$word_count" -eq 2 ] && candidates="default_backup_name auto_compression verify_integrity backup_storage_path max_backups auto_cleanup keep_daily keep_weekly default_interval background_daemon notify_on_completion encrypt_backups storage_permissions sign_manifest" ;;
+                system_process)
+                    if [ "$word_count" -eq 2 ]; then candidates="kill"
+                    elif [ "$word_count" -eq 3 ] && [[ "${words[1]}" == kill ]]; then candidates="public secret backup backup_delete addon:$(_dbm_python --complete-addons 2>/dev/null | sed 's/^/addon:/')"; fi ;;
+                import|export)
+                    candidates="$(compgen -f -- "$current")" ;;
+            esac
+        fi
+    fi
+    if [ "$conn_flag" != "true" ]; then prefix="$current"; fi
+    if [[ "$current" == *,* ]] && [ "$conn_flag" != "true" ]; then
+        local before_comma="${current%,*}," comma_prefix="${current##*,}"
+        mapfile -t matches < <(compgen -W "$candidates" -- "$comma_prefix")
+        candidates=""
+        for candidate in "${matches[@]}"; do candidates+="$before_comma$candidate "; done
+        prefix="$current"
+    fi
+    if [ -n "$candidates" ]; then
+        mapfile -t matches < <(compgen -W "$candidates" -- "$prefix")
+        if [ "${#matches[@]}" -eq 1 ]; then
+            if [ "$conn_flag" = "true" ]; then
+                new_left="${left%"$current"}--conn=${matches[0]} "
+            else
+                new_left="${left%"$prefix"}${matches[0]} "
+            fi
+            READLINE_LINE="$new_left$right"
+            READLINE_POINT=${#new_left}
+        elif [ "${#matches[@]}" -gt 1 ]; then
+            common="${matches[0]}"
+            for candidate in "${matches[@]:1}"; do
+                while [ -n "$common" ] && [ "${candidate:0:${#common}}" != "$common" ]; do common="${common%?}"; done
+            done
+            if [ -n "$common" ] && [ "$common" != "$prefix" ]; then
+                if [ "$conn_flag" = "true" ]; then
+                    new_left="${left%"$current"}--conn=$common"
+                else
+                    new_left="${left%"$prefix"}$common"
+                fi
+                READLINE_LINE="$new_left$right"
+                READLINE_POINT=${#new_left}
+            else
+                printf '\n%s\n' "${matches[@]}" >&2
+                READLINE_LINE="$left$right"
+                READLINE_POINT=${#left}
+            fi
+        fi
+    fi
+}
+bind 'set enable-bracketed-paste on' 2>/dev/null || true
+bind 'set enable-meta-key on' 2>/dev/null || true
+bind -x '"\C-i": _dbm_readline_complete' 2>/dev/null || true
+
+_dbm_python --auto-repair >/dev/null 2>&1 || true
+show_banner
+load_database_history
+
+_DBM_REPAIR_PID=""
+if [ "$(basename -- "$SCRIPT_FILE")" = "cdbm" ]; then
+    ( while :; do sleep 60; _dbm_python --auto-repair >/dev/null 2>&1 || true; done ) &
+    _DBM_REPAIR_PID=$!
+    trap 'if [ -n "$_DBM_REPAIR_PID" ]; then kill "$_DBM_REPAIR_PID" 2>/dev/null || true; fi' EXIT
+fi
+
+while true; do
+    line=""
+    printf -v _dbm_prompt '%b' "\001${CYAN}\002${HOST}\001${NC}\002@\001${BLUE}\002${CURRENT_DB}\001${NC}\002 -> "
+    if ! IFS= read -e -r -p "$_dbm_prompt" line; then
+        printf '%b\n' "${GREEN}Exiting. Goodbye!${NC}"
+        exit 0
+    fi
+    line=$(trim_text "$line")
+    [ -z "$line" ] && continue
+    if is_registered_command_line "$line"; then save_database_history "$line"; fi
+
+    OLD_IFS="$IFS"
+    IFS='|' read -r -a command_items <<< "$line"
+    IFS="$OLD_IFS"
+
+    for cmd_item in "${command_items[@]}"; do
+        cmd_item=$(trim_text "$cmd_item")
+        [ -z "$cmd_item" ] && continue
+        command="${cmd_item%%[[:space:]]*}"
+        if [ "$command" = "$cmd_item" ]; then
+            args=""
+        else
+            args="${cmd_item#"$command"}"
+            args=$(trim_text "$args")
+        fi
+
+        case "$command" in
+            --install|--update|--repair|--uninstall)
+                printf '%b\n' "${RED}Lifecycle flags cannot run inside the interactive CLI. Run 'cdbm $command' from the system shell.${NC}"
+                ;;
+            exit|quit)
+                printf '%b\n' "${GREEN}Exiting. Goodbye!${NC}"
+                exit 0
+                ;;
+            help)
+                show_help
+                ;;
+            clear)
+                clear
+                ;;
+            use)
+                use_name="$args"
+                use_name="${use_name#\"}"; use_name="${use_name%\"}"
+                use_name="${use_name#\'}"; use_name="${use_name%\'}"
+                if [ -z "$use_name" ]; then
+                    printf '%b\n' "${RED}Error: Database name required. Usage: use <name>${NC}"
+                elif [ ! -f "db_manage/database/$use_name/$use_name.db" ]; then
+                    printf '%b\n' "${RED}Error: Database '$use_name' does not exist.${NC}"
+                else
+                    _dbm_python "$CURRENT_DB" use "$(printf '%q' "$use_name" | sed "s/^'//;s/'$//")"
+                    if [ $? -eq 0 ]; then CURRENT_DB="$use_name"; load_database_history; fi
+                fi
+                ;;
+            system_terminate)
+                _dbm_python "$CURRENT_DB" "$command" "$args"
+                if [ "$CURRENT_DB" != "none" ] && [ ! -f "db_manage/database/$CURRENT_DB/$CURRENT_DB.db" ]; then
+                    CURRENT_DB="none"
+                    load_database_history
+                fi
+                show_banner
+                ;;
+            drop_database)
+                _dbm_python "$CURRENT_DB" "$command" "$args"
+                if [ "$CURRENT_DB" != "none" ] && [ ! -f "db_manage/database/$CURRENT_DB/$CURRENT_DB.db" ]; then
+                    CURRENT_DB="none"
+                    load_database_history
+                fi
+                ;;
+            rename_database)
+                _old_name="${args%%[[:space:]]*}"
+                _new_name="${args#"$_old_name"}"
+                _new_name=$(trim_text "$_new_name")
+                _old_name="${_old_name#\"}"; _old_name="${_old_name%\"}"
+                _new_name="${_new_name#\"}"; _new_name="${_new_name%\"}"
+                _dbm_python "$CURRENT_DB" "$command" "$args"
+                if [ "$CURRENT_DB" = "$_old_name" ] && [ -f "db_manage/database/$_new_name/$_new_name.db" ]; then
+                    CURRENT_DB="$_new_name"
+                    load_database_history
+                fi
+                ;;
+            *)
+                _dbm_python "$CURRENT_DB" "$command" "$args"
+                _rc=$?
+                if [ "$_rc" -eq 2 ]; then
+                    printf '%b\n' "${RED}Unknown command: '$command'. Type 'help' for available commands.${NC}"
+                fi
+                ;;
+        esac
+    done
+done
+
+# The following here-document is a protected payload: it is Python source code,
+# not a second file. _dbm_python extracts it from this .sh file at run time.
+: <<'__DB_MANAGER_PYTHON_PAYLOAD__'
+#__DBM_PYTHON_BEGIN__
+#!/usr/bin/env python3
+from __future__ import annotations
+import contextlib
+import ast
+import ssl
+import csv
+import base64
+import decimal
+import io
+import datetime as dt
+import fcntl
+import getpass
+import hashlib
+import html
+import hmac
+import http.server
+import json
+import os
+import pathlib
+import pwd
+import re
+import shlex
+import shutil
+import sqlite3
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import urllib.error
+import uuid
+import xml.etree.ElementTree as ET
+from typing import Any
+
+# The Python implementation is embedded inside the distributed Bash file.
+# Bash passes its absolute path through DB_MANAGER_SCRIPT so API/backup workers
+# can relaunch this same single file without an external Python module.
+SHELL_SCRIPT = pathlib.Path(os.environ.get("DB_MANAGER_SCRIPT", os.path.abspath(sys.argv[0]))).resolve()
+try:
+    _dbm_tty_in = open("/dev/tty", "r", encoding="utf-8", errors="replace")
+    if _dbm_tty_in.isatty():
+        sys.stdin = _dbm_tty_in
+except OSError:
+    pass
+
+ROOT = pathlib.Path.cwd() / "db_manage"
+DB_ROOT = ROOT / "database"
+RESET = "\033[0m"
+RED = "\033[0;31m"
+GREEN = "\033[0;32m"
+YELLOW = "\033[1;33m"
+CYAN = "\033[0;36m"
+BOLD = "\033[1m"
+
+# Cross-thread and cross-process synchronization. Each table has its own lock,
+# while the lock file is held with flock() so API workers and the CLI coordinate.
+_TABLE_LOCKS: dict[str, threading.RLock] = {}
+_TABLE_LOCKS_GUARD = threading.Lock()
+SHARD_SIZE = 1000
+STORAGE_VERSION = 2
+INTERCHANGE_FORMAT = "custom-db-manager-interchange"
+INTERCHANGE_VERSION = 1
+MAX_IMPORT_BYTES = 256 * 1024 * 1024
+MAX_IMPORT_ROWS = 1_000_000
+APP_VERSION = "1.0.5"
+CDBM_ADDON_FORMAT = "custom-db-manager-addon"
+CDBM_ADDON_FORMAT_VERSION = 1
+CDBM_ADDON_CATALOG_API = "https://api.github.com/repos/afonsoinaciocarreira-cmd/custom-db-manager/contents/addons"
+CDBM_ADDON_RAW_ROOT = "https://raw.githubusercontent.com/afonsoinaciocarreira-cmd/custom-db-manager/refs/heads/main/addons"
+CDBM_ADDON_PERMISSIONS = frozenset({"webhook.transform", "bot.worker", "database.read", "database.write", "secrets.read"})
+ADDON_ROOT = ROOT / "addons"
+ADDON_REGISTRY = ADDON_ROOT / "registry.json"
+_ADDON_SECRET_PREFIX = b"CDBM-ENC-V1\n"
+_ADDON_MAX_PACKAGE_BYTES = 2 * 1024 * 1024
+_ADDON_MAX_PAYLOAD_BYTES = 1024 * 1024
+_ADDON_DEFAULT_EVENTS = ["database.*", "table.*", "column.*", "index.*", "record.*", "data.*", "backup.*", "api.*", "webhook.*", "conn.*", "system.*"]
+WEBHOOK_EVENT_CATALOG = {
+    "database.created", "database.create_failed", "database.selected", "database.select_failed",
+    "database.renamed", "database.rename_failed", "database.dropped", "database.drop_failed",
+    "database.dumped", "database.dump_failed", "database.listed", "database.list_failed", "database.described", "database.describe_failed",
+    "table.created", "table.create_failed", "table.renamed", "table.rename_failed",
+    "table.dropped", "table.drop_failed", "table.truncated", "table.truncate_failed",
+    "table.listed", "table.query_failed",
+    "column.created", "column.create_failed", "column.renamed", "column.rename_failed",
+    "column.dropped", "column.drop_failed", "column.listed", "column.list_failed",
+    "index.enabled", "index.enable_failed", "index.disabled", "index.disable_failed",
+    "index.rebuilt", "index.rebuild_failed", "index.status_checked", "index.operation_failed",
+    "record.inserted", "record.insert_failed", "record.queried", "record.query_failed",
+    "record.searched", "record.search_failed", "record.updated", "record.update_failed",
+    "record.deleted", "record.delete_failed",
+    "data.import_started", "data.imported", "data.import_failed", "data.export_started",
+    "data.exported", "data.export_failed", "data.dry_run_completed", "data.validation_failed",
+    "backup.created", "backup.failed", "backup.listed", "backup.list_failed",
+    "backup.restored", "backup.restore_failed", "backup.deleted", "backup.delete_failed",
+    "backup.schedule_updated", "backup.schedule_update_failed", "backup.config_updated",
+    "backup.config_update_failed", "backup.integrity_verified", "backup.integrity_failed",
+    "api.configured", "api.configuration_failed", "api.updated", "api.update_failed",
+    "api.started", "api.start_failed", "api.stopped", "api.stop_failed", "api.deleted",
+    "api.delete_failed", "api.permissions_updated", "api.permission_update_failed",
+    "api.key_added", "api.key_add_failed", "api.key_removed", "api.key_remove_failed",
+    "api.auth_failed", "api.rate_limited", "api.request_succeeded", "api.request_failed", "api.status_checked", "api.status_failed", "api.key_listed", "api.key_list_failed", "api.operation_failed",
+    "api.remote_access_enabled", "api.remote_access_disabled", "api.remote_access_failed",
+    "webhook.ping", "webhook.added", "webhook.create_failed", "webhook.updated",
+    "webhook.update_failed", "webhook.removed", "webhook.delete_failed",
+    "webhook.secret_added", "webhook.secret_add_failed", "webhook.secret_removed",
+    "webhook.secret_remove_failed", "webhook.secret_listed", "webhook.events_updated", "webhook.test_queued",
+    "webhook.status_checked", "webhook.status_failed", "webhook.listed", "webhook.list_failed", "webhook.secret_list_failed", "webhook.start_failed",
+    "webhook.stop_failed", "webhook.test_failed", "webhook.operation_failed", "webhook.config_checked",
+    "conn.created", "conn.create_failed", "conn.updated", "conn.update_failed",
+    "conn.deleted", "conn.delete_failed", "conn.tested", "conn.test_failed",
+    "conn.status_checked", "conn.status_failed", "conn.listed", "conn.list_failed", "conn.config_checked", "conn.config_updated", "conn.config_failed",
+    "conn.secret_added", "conn.secret_add_failed", "conn.secret_removed", "conn.secret_remove_failed", "conn.secret_listed", "conn.secret_list_failed",
+    "conn.handshake_succeeded", "conn.handshake_failed", "conn.remote_command_started",
+    "conn.remote_command_succeeded", "conn.remote_command_failed", "conn.operation_failed",
+    "system.process_listed", "system.process_list_failed", "system.process_killed", "system.process_kill_failed",
+    "system.terminated", "system.terminate_failed",
+    "addon.installed", "addon.install_failed", "addon.enabled", "addon.disabled",
+    "addon.started", "addon.start_failed", "addon.stopped", "addon.stop_failed",
+    "addon.config_updated", "addon.secret_added", "addon.secret_removed", "addon.deleted",
+    "addon.operation_failed",
+
+}
+_WEBHOOK_LOG_LOCK = threading.Lock()
+
+
+_SECRET_FILE_NAMES = {"database.cfg", "secrets.env", "webhook_secrets.json", "conn_secrets.json"}
+_SECRET_FILE_PREFIX = b"CDBM-ENC-V1\n"
+_SECRET_VALUE_PREFIX = "CDBM-ENC-V1:"
+
+
+def _database_for_secret_path(path: pathlib.Path) -> str | None:
+    try:
+        relative = path.absolute().relative_to(DB_ROOT.absolute())
+        return relative.parts[0] if len(relative.parts) >= 2 else None
+    except (ValueError, OSError):
+        return None
+
+
+def _secret_master_path(db: str) -> pathlib.Path:
+    return dirs(db)["secrets"] / ".secrets_master.key"
+
+
+def _ensure_secret_master_key(db: str) -> pathlib.Path:
+    key_path = _secret_master_path(db)
+    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if key_path.is_symlink():
+        raise RuntimeError(f"The local secrets master key must not be a symbolic link: {key_path}")
+    if not key_path.exists():
+        d = dirs(db)
+        encrypted_state = False
+        for candidate in (d["keys_cfg"], d["secrets_env"], d["webhook_secrets"], d["connection_secrets"]):
+            if candidate.is_file() and candidate.read_bytes().startswith(_SECRET_FILE_PREFIX):
+                encrypted_state = True
+                break
+        if not encrypted_state:
+            for api_type in ("public", "secret"):
+                cfg = d["api"] / api_type / "api.cfg"
+                if cfg.is_file() and _SECRET_VALUE_PREFIX.encode("ascii") in cfg.read_bytes():
+                    encrypted_state = True
+                    break
+        if encrypted_state:
+            raise RuntimeError(
+                f"The master key for database '{db}' is missing. Encrypted secrets were left untouched; "
+                "restore the original secrets/.secrets_master.key from a secure external copy."
+            )
+        key_data = base64.urlsafe_b64encode(os.urandom(48)) + b"\n"
+        try:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(key_data)
+                stream.flush()
+                os.fsync(stream.fileno())
+    if not key_path.is_file():
+        raise RuntimeError(f"The local secrets master key is not a regular file: {key_path}")
+    os.chmod(key_path, 0o600)
+    if not key_path.read_bytes().strip():
+        raise RuntimeError(f"The local secrets master key is empty: {key_path}")
+    return key_path
+
+
+def _openssl_secret(payload: bytes, db: str, decrypt: bool = False) -> bytes:
+    key_path = _ensure_secret_master_key(db)
+    command = ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-a", "-A", "-pass", f"file:{key_path}"]
+    if decrypt:
+        command.insert(2, "-d")
+    try:
+        result = subprocess.run(command, input=payload, capture_output=True, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError("OpenSSL is required for database secret encryption.") from exc
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError("Local secret encryption/decryption failed" + (f": {message}" if message else "."))
+    return result.stdout
+
+
+def _is_whole_encrypted_secret(path: pathlib.Path) -> bool:
+    return path.name in _SECRET_FILE_NAMES and _database_for_secret_path(path) is not None
+
+
+def _encrypt_secret_file_bytes(path: pathlib.Path, payload: bytes) -> bytes:
+    if not _is_whole_encrypted_secret(path) or payload.startswith(_SECRET_FILE_PREFIX):
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    encrypted = _openssl_secret(payload, db)
+    return _SECRET_FILE_PREFIX + encrypted + b"\n"
+
+
+def _decrypt_secret_file_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
+    if not _is_whole_encrypted_secret(path):
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    if payload.startswith(_SECRET_FILE_PREFIX):
+        return _openssl_secret(payload[len(_SECRET_FILE_PREFIX):].strip(), db, decrypt=True)
+    if migrate:
+        atomic_write_bytes(path, payload, 0o600)
+    return payload
+
+
+def _encrypt_api_config_bytes(path: pathlib.Path, payload: bytes) -> bytes:
+    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    lines = payload.decode("utf-8", errors="strict").splitlines()
+    result = []
+    for line in lines:
+        if "=" not in line:
+            result.append(line)
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() in {"SecretKey1", "SecretKey2"} and value and not value.startswith(_SECRET_VALUE_PREFIX):
+            cipher = _openssl_secret(value.encode("utf-8"), db)
+            value = _SECRET_VALUE_PREFIX + base64.b64encode(cipher).decode("ascii")
+        result.append(f"{key}={value}")
+    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _decrypt_api_config_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
+    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    lines = payload.decode("utf-8", errors="replace").splitlines()
+    result = []
+    changed = False
+    for line in lines:
+        if "=" not in line:
+            result.append(line)
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() in {"SecretKey1", "SecretKey2"} and value.startswith(_SECRET_VALUE_PREFIX):
+            cipher = base64.b64decode(value[len(_SECRET_VALUE_PREFIX):], validate=True)
+            value = _openssl_secret(cipher, db, decrypt=True).decode("utf-8")
+        elif key.strip() in {"SecretKey1", "SecretKey2"} and value:
+            changed = True
+        result.append(f"{key}={value}")
+    if changed and migrate:
+        atomic_write_bytes(path, payload, 0o600)
+    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _read_secret_aware_bytes(path: pathlib.Path) -> bytes:
+    payload = path.read_bytes()
+    if _is_whole_encrypted_secret(path):
+        return _decrypt_secret_file_bytes(path, payload)
+    if path.name == "api.cfg" and _database_for_secret_path(path) is not None:
+        decoded = _decrypt_api_config_bytes(path, payload)
+        if decoded != payload:
+            return decoded
+        return decoded
+    return payload
+
+
+def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int | None = None) -> None:
+    if _is_whole_encrypted_secret(path):
+        payload = _encrypt_secret_file_bytes(path, payload)
+    elif path.name == "api.cfg":
+        payload = _encrypt_api_config_bytes(path, payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if mode is not None:
+            os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except Exception:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_name)
+        raise
+
+
+def atomic_write_text(path: pathlib.Path, value: str, mode: int | None = None) -> None:
+    atomic_write_bytes(path, value.encode("utf-8"), mode)
+
+
+def atomic_write_json(path: pathlib.Path, value: Any, mode: int | None = None) -> None:
+    atomic_write_text(path, json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", mode)
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: pathlib.Path, create_parent: bool = True):
+    key = str(lock_path.resolve())
+    with _TABLE_LOCKS_GUARD:
+        thread_lock = _TABLE_LOCKS.setdefault(key, threading.RLock())
+    with thread_lock:
+        if create_parent:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        elif not lock_path.parent.is_dir():
+            raise FileNotFoundError(f"Lock parent directory no longer exists: {lock_path.parent}")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def table_lock(folder: pathlib.Path):
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table directory does not exist: {folder}")
+    return file_lock(folder / ".table.lock", create_parent=False)
+
+
+def clean_cell_value(value: Any) -> str:
+    value = str(value)
+    if "\x00" in value:
+        raise ValueError("Column values cannot contain NUL characters.")
+    return value
+
+
+def cprint(text: str, color: str = GREEN) -> None:
+    print(f"{color}{text}{RESET}")
+
+
+def show_cli_banner() -> None:
+    print(f"{CYAN}=================================================={RESET}")
+    print(f"{BOLD}        CUSTOM DB MANAGER CLI - Version 1.0.5   {RESET}")
+    print(f"{CYAN}=================================================={RESET}")
+    print(f" Type '{YELLOW}help{RESET}' for commands or '{RED}exit{RESET}' to quit.\n")
+
+
+def valid_name(name: str, what: str = "name") -> str:
+    # Preserve the original CLI's support for spaces in database/table names,
+    # while preventing path traversal or control characters.
+    if (not name or name in {".", ".."} or "/" in name or "\x00" in name
+            or len(name.encode("utf-8")) > 200 or any(ord(ch) < 32 for ch in name)):
+        raise ValueError(f"Invalid {what}: path separators and control characters are not allowed.")
+    return name
+
+
+def valid_backup_name(name: str) -> str:
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
+        raise ValueError("Invalid backup name: spaces are not allowed; use letters, numbers, '.', '_' or '-'.")
+    return name
+
+
+def db_dir(db: str) -> pathlib.Path:
+    valid_name(db, "database name")
+    return DB_ROOT / db
+
+
+def dirs(db: str) -> dict[str, pathlib.Path]:
+    base = db_dir(db)
+    return {
+        "base": base,
+        "tables": base / "tables",
+        "api": base / "api",
+        "secrets": base / "secrets",
+        "backups": base / "backups",
+        "history": base / ".cli_history",
+        "backup_cfg": base / "secrets" / "backup_configs.cfg",
+        "schedule_cfg": base / "secrets" / "backup_schedule.cfg",
+        "keys_cfg": base / "secrets" / "database.cfg",
+        "secrets_env": base / "secrets" / "secrets.env",
+        "webhooks_cfg": base / "secrets" / "webhooks.json",
+        "webhook_secrets": base / "secrets" / "webhook_secrets.json",
+        "webhook_events": base / "secrets" / "webhook_events.json",
+        "webhook_log": base / "webhooks.log",
+        "connections_cfg": base / "secrets" / "connections.json",
+        "connection_secrets": base / "secrets" / "conn_secrets.json",
+    }
+
+
+def migrate_legacy_storage() -> None:
+    """Migrate former global settings into independent per-database copies once."""
+    runtime = ROOT / "runtime"
+    marker = runtime / ".legacy_storage_migrated"
+    if marker.exists():
+        return
+    legacy_secrets = ROOT / "secrets"
+    legacy_backups = ROOT / "backups"
+    runtime.mkdir(parents=True, exist_ok=True)
+    databases = [p for p in DB_ROOT.iterdir() if p.is_dir()] if DB_ROOT.exists() else []
+    if legacy_secrets.exists():
+        # Old global backup daemons must not continue operating on the old layout.
+        for pid_file in legacy_secrets.glob("backup_*.pid"):
+            # Use the same safe identity-aware process-tree termination as the
+            # current service manager; never signal a bare, potentially reused PID.
+            with contextlib.suppress(Exception):
+                stop_pid_file(pid_file)
+        for base in databases:
+            target = base / "secrets"
+            target.mkdir(parents=True, exist_ok=True)
+            for filename in ("secrets.env", "database.cfg", "backup_configs.cfg", "backup_schedule.cfg"):
+                source = legacy_secrets / filename
+                dest = target / filename
+                if source.is_file() and (not dest.exists() or dest.stat().st_size == 0):
+                    shutil.copy2(source, dest)
+                    os.chmod(dest, 0o600)
+            schedule = target / "backup_schedule.cfg"
+            if schedule.exists():
+                # Do not silently start legacy global jobs against a different database.
+                lines = []
+                for line in schedule.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if "=" in line:
+                        name, value = line.split("=", 1)
+                        _, sep, interval = value.partition(":")
+                        lines.append(f"{name}=false:{interval if sep and interval else '1h'}")
+                if lines: atomic_write_text(schedule, "\n".join(lines) + "\n", 0o600)
+        archived_name = "pending-global-secrets" if not databases else "legacy-global-secrets"
+        archived = runtime / archived_name
+        if archived.exists(): archived = runtime / f"{archived_name}-{int(time.time())}"
+        with contextlib.suppress(OSError): legacy_secrets.rename(archived)
+    if legacy_backups.exists():
+        archived = runtime / "legacy-global-backups"
+        if archived.exists(): archived = runtime / f"legacy-global-backups-{int(time.time())}"
+        with contextlib.suppress(OSError): legacy_backups.rename(archived)
+    atomic_write_text(marker, "migrated\n", 0o600)
+
+
+def write_api_server_stub(db: str, api_type: str, api_dir: pathlib.Path) -> None:
+    path = api_dir / "server.py"
+    content = (
+        "#!/usr/bin/env bash\n"
+        "# DB_MANAGER_EXT_SERVER_STUB\n"
+        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --serve {shlex.quote(db)} {shlex.quote(api_type)}\n"
+    )
+    atomic_write_text(path, content, 0o700)
+
+
+def write_backup_server_stub(db: str, secrets_dir: pathlib.Path) -> None:
+    path = secrets_dir / "backup_server.py"
+    content = (
+        "#!/usr/bin/env bash\n"
+        "# DB_MANAGER_EXT_BACKUP_STUB\n"
+        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --worker {shlex.quote(db)} \"$1\" \"${{2:-300}}\"\n"
+    )
+    atomic_write_text(path, content, 0o700)
+
+
+def ensure_db_layout(db: str) -> dict[str, pathlib.Path]:
+    migrate_legacy_storage()
+    d = dirs(db)
+    for key in ("tables", "api", "secrets", "backups"):
+        d[key].mkdir(parents=True, exist_ok=True)
+    pending = ROOT / "runtime" / "pending-global-secrets"
+    if pending.is_dir():
+        for filename in ("secrets.env", "database.cfg", "backup_configs.cfg", "backup_schedule.cfg"):
+            src, dst = pending / filename, d["secrets"] / filename
+            if src.is_file() and (not dst.exists() or dst.stat().st_size == 0):
+                shutil.copy2(src, dst); os.chmod(dst, 0o600)
+        schedule = d["secrets"] / "backup_schedule.cfg"
+        if schedule.exists():
+            safe_lines = []
+            for line in schedule.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" in line:
+                    fn, value = line.split("=", 1); _, sep, interval = value.partition(":")
+                    safe_lines.append(f"{fn}=false:{interval if sep and interval else '1h'}")
+            if safe_lines: atomic_write_text(schedule, "\n".join(safe_lines) + "\n", 0o600)
+        archived = ROOT / "runtime" / "legacy-global-secrets"
+        if archived.exists(): archived = ROOT / "runtime" / f"legacy-global-secrets-{int(time.time())}"
+        with contextlib.suppress(OSError): pending.rename(archived)
+    write_backup_server_stub(db, d["secrets"])
+    for api_type in ("public", "secret"):
+        api_dir = d["api"] / api_type
+        api_dir.mkdir(parents=True, exist_ok=True)
+        write_api_server_stub(db, api_type, api_dir)
+        if api_type == "public":
+            perm = api_dir / "permissions.cfg"
+            if not perm.exists():
+                atomic_write_text(
+                    perm,
+                    "show_tables=false\ndump_db=false\nselect_from=false\ninsert_into=false\n"
+                    "create_table=false\ndrop_table=false\ndelete_from=false\ndelete_record=false\n"
+                    "create_column=false\ndrop_column=false\nshow_columns=false\nrename_column=false\n"
+                    "update=false\nrename_table=false\n", 0o600)
+    if (d["api"] / "public" / "permissions.cfg").exists():
+        current_permissions = read_kv(d["api"] / "public" / "permissions.cfg")
+        required_permissions = {"show_tables": "false", "dump_db": "false", "select_from": "false", "insert_into": "false",
+                               "create_table": "false", "drop_table": "false", "delete_from": "false", "delete_record": "false",
+                               "create_column": "false", "drop_column": "false", "show_columns": "false", "rename_column": "false",
+                               "update": "false", "rename_table": "false", "search": "false", "index": "false", "import": "false",
+                               "export": "false", "backup": "false", "backups": "false", "backup_restore": "false", "backup_delete": "false",
+                               "backup_schedule": "false", "backup_configs": "false", "api_status": "false", "api_start": "false",
+                               "api_stop": "false", "api_delete": "false", "api_setup": "false", "api_edit": "false",
+                               "api_permissions": "false", "api_key": "false", "webhook_setup": "false",
+                               "webhook_status": "false", "webhook_start": "false", "webhook_stop": "false", "webhook_delete": "false",
+                               "webhook_configs": "false", "webhook_test": "false", "webhook_edit": "false", "webhook_events": "false",
+                               "webhook_secret": "false", "system_process": "false", "describe": "false", "webhook_list": "false",
+                               "conn_status": "false", "conn_delete": "false", "conn_test": "false", "conn_setup": "false",
+                               "conn_edit": "false", "conn_configs": "false", "conn_list": "false", "conn_secret": "false"}
+        merged_permissions = {**required_permissions, **current_permissions}
+        if merged_permissions != current_permissions:
+            write_kv(d["api"] / "public" / "permissions.cfg", merged_permissions, 0o600)
+    if not (d["base"] / f"{db}.db").exists():
+        atomic_write_text(d["base"] / f"{db}.db",
+                          json.dumps({"database": db, "tables": {}}, indent=2) + "\n", 0o600)
+    if not d["backup_cfg"].exists() or d["backup_cfg"].stat().st_size == 0:
+        write_backup_config(d["backup_cfg"], default_backup_config())
+    if not d["schedule_cfg"].exists() or d["schedule_cfg"].stat().st_size == 0:
+        atomic_write_text(d["schedule_cfg"], "backup=false:1h\nbackup_delete=false:1d\n", 0o600)
+    if not d["keys_cfg"].exists():
+        d["keys_cfg"].touch(mode=0o600)
+    if not d["secrets_env"].exists():
+        d["secrets_env"].touch(mode=0o600)
+    if not d["webhooks_cfg"].exists(): atomic_write_json(d["webhooks_cfg"], {}, 0o600)
+    if not d["webhook_secrets"].exists(): atomic_write_json(d["webhook_secrets"], {}, 0o600)
+    if not d["webhook_events"].exists(): atomic_write_json(d["webhook_events"], {}, 0o600)
+    if not d["connections_cfg"].exists(): atomic_write_json(d["connections_cfg"], {}, 0o600)
+    if not d["connection_secrets"].exists(): atomic_write_json(d["connection_secrets"], {}, 0o600)
+    _ensure_secret_master_key(db)
+    for secret_path in (d["keys_cfg"], d["secrets_env"], d["webhook_secrets"], d["connection_secrets"]):
+        if secret_path.exists() and not secret_path.read_bytes().startswith(_SECRET_FILE_PREFIX):
+            atomic_write_bytes(secret_path, secret_path.read_bytes(), 0o600)
+    with contextlib.suppress(OSError):
+        os.chmod(d["secrets"], 0o700)
+        os.chmod(d["keys_cfg"], 0o600)
+        os.chmod(d["secrets_env"], 0o600)
+    return d
+
+
+def default_backup_config() -> dict[str, dict[str, str]]:
+    return {
+        "General": {"default_backup_name": "auto", "auto_compression": "true", "verify_integrity": "false", "backup_storage_path": ""},
+        "Retention": {"max_backups": "10", "auto_cleanup": "false", "keep_daily": "false", "keep_weekly": "false"},
+        "Schedule": {"default_interval": "1h", "background_daemon": "true", "notify_on_completion": "false"},
+        "Security": {"encrypt_backups": "false", "storage_permissions": "700", "sign_manifest": "false"},
+    }
+
+
+def write_backup_config(path: pathlib.Path, cfg: dict[str, dict[str, str]]) -> None:
+    lines = []
+    for section, values in cfg.items():
+        lines.append(f"[{section}]")
+        lines.extend(f"{k}={v}" for k, v in values.items())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, "\n".join(lines) + "\n", 0o600)
+
+
+def read_backup_config(db: str) -> dict[str, dict[str, str]]:
+    d = ensure_db_layout(db)
+    cfg = default_backup_config()
+    section = None
+    for raw in d["backup_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            cfg.setdefault(section, {})
+        elif "=" in line and section:
+            k, v = line.split("=", 1)
+            cfg.setdefault(section, {})[k.strip()] = v.strip()
+    return cfg
+
+
+def cfg_value(cfg: dict[str, dict[str, str]], key: str, default: str = "") -> str:
+    for values in cfg.values():
+        if key in values:
+            return values[key]
+    return default
+
+
+def backup_directory(db: str, cfg: dict[str, dict[str, str]] | None = None, create: bool = True) -> pathlib.Path:
+    """Return the per-database backup directory, optionally on another filesystem.
+
+    A configured external path must already exist and reside on a different
+    filesystem from db_manage. This prevents a missing secondary disk from
+    silently becoming an ordinary directory on the primary disk.
+    """
+    d = dirs(db)
+    if cfg is None:
+        cfg = read_backup_config(db)
+    raw = cfg_value(cfg, "backup_storage_path", "").strip()
+    if not raw:
+        target = d["backups"]
+        if create:
+            target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    base = pathlib.Path(raw).expanduser()
+    if not base.is_absolute():
+        raise ValueError("backup_storage_path must be an absolute directory on the secondary disk.")
+    try:
+        base = base.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(f"Configured backup storage is unavailable: {raw} ({exc}).") from exc
+    if not base.is_dir():
+        raise ValueError("backup_storage_path must point to an existing directory.")
+    try:
+        primary_device = ROOT.resolve().stat().st_dev
+        backup_device = base.stat().st_dev
+    except OSError as exc:
+        raise RuntimeError(f"Cannot verify backup storage filesystem: {exc}") from exc
+    if backup_device == primary_device:
+        raise ValueError("backup_storage_path must be on a different filesystem from the primary db_manage directory.")
+    if not os.access(base, os.W_OK | os.X_OK):
+        raise PermissionError(f"Backup storage directory is not writable: {base}")
+    target = base / valid_name(db, "database name")
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+        os.chmod(target, 0o700)
+    return target
+
+
+def validate_backup_storage_path(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ""
+    base = pathlib.Path(value).expanduser()
+    if not base.is_absolute():
+        raise ValueError("backup_storage_path must be an absolute path. Use an empty value to restore local storage.")
+    if not base.exists() or not base.is_dir():
+        raise ValueError("The selected backup_storage_path must already exist and be mounted.")
+    resolved = base.resolve(strict=True)
+    if resolved.stat().st_dev == ROOT.resolve().stat().st_dev:
+        raise ValueError("The selected directory is on the primary filesystem. Choose a directory on the secondary disk.")
+    if not os.access(resolved, os.W_OK | os.X_OK):
+        raise PermissionError(f"The selected directory is not writable: {resolved}")
+    return str(resolved)
+
+
+def migrate_backup_files(old_dir: pathlib.Path, new_dir: pathlib.Path) -> int:
+    """Copy existing backup archives/manifests to the newly selected store."""
+    if old_dir.resolve() == new_dir.resolve():
+        return 0
+    if not old_dir.is_dir():
+        return 0
+    new_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in old_dir.iterdir():
+        if not item.is_file():
+            continue
+        destination = new_dir / item.name
+        if not destination.exists():
+            shutil.copy2(item, destination)
+            copied += 1
+    return copied
+
+
+def webhook_paths(db: str) -> dict[str, pathlib.Path]:
+    d = ensure_db_layout(db)
+    return {"webhooks": d["webhooks_cfg"], "secrets": d["webhook_secrets"],
+            "events": d["webhook_events"], "log": d["webhook_log"]}
+
+
+def _read_json_object(path: pathlib.Path) -> dict[str, Any]:
+    try:
+        value = json.loads(_read_secret_aware_bytes(path).decode("utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read configuration file '{path}': {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"Configuration file '{path}' must contain a JSON object.")
+    return value
+
+
+def webhook_records(db: str) -> dict[str, dict[str, Any]]:
+    raw = _read_json_object(webhook_paths(db)["webhooks"])
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def webhook_write_records(db: str, records: dict[str, dict[str, Any]]) -> None:
+    atomic_write_json(webhook_paths(db)["webhooks"], records, 0o600)
+
+
+def webhook_secret_records(db: str) -> dict[str, str]:
+    raw = _read_json_object(webhook_paths(db)["secrets"])
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def webhook_event_enabled(db: str, event: str) -> bool:
+    flags = _read_json_object(webhook_paths(db)["events"])
+    return str(flags.get(event, "true")).lower() == "true"
+
+
+def webhook_event_command(db: str, args: list[str]) -> None:
+    if len(args) != 2:
+        raise ValueError("Usage: webhook_events <event> <true|false>")
+    event, state = args[0], parse_bool(args[1])
+    if event not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", event) and event != "*":
+        raise ValueError(f"Webhook event '{event}' is not in the supported event catalog.")
+    path = webhook_paths(db)["events"]
+    flags = _read_json_object(path)
+    flags[event] = state
+    atomic_write_json(path, flags, 0o600)
+    cprint(f"Webhook event '{event}' set to '{state}'.")
+
+
+def webhook_selector_matches(selector: str, event: str, payload: dict[str, Any]) -> bool:
+    name, sep, table_filter = selector.partition(":")
+    if table_filter:
+        if str(payload.get("table", "")) != table_filter:
+            return False
+    if name == "*":
+        return True
+    if name.endswith(".*"):
+        return event.startswith(name[:-1])
+    return name == event
+
+
+def _append_webhook_log(db: str, entry: dict[str, Any]) -> None:
+    path = webhook_paths(db)["log"]
+    with _WEBHOOK_LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+
+def _deliver_webhook(db: str, name: str, target: dict[str, Any], event: str,
+                     payload: dict[str, Any], delivery_id: str) -> None:
+    url = str(target.get("url", ""))
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
+                                 "event": event, "audit_event": "webhook.delivery_failed", "status_code": 0,
+                                 "latency_ms": 0, "error": "Webhook URL must use HTTP or HTTPS.",
+                                 "delivery_id": delivery_id})
+        return
+    paths = webhook_paths(db)
+    secret_id = str(target.get("secret", ""))
+    secret = webhook_secret_records(db).get(secret_id, "") if secret_id else ""
+    try:
+        payload = addon_transform_webhook_payload(db, name, target, event, payload)
+    except Exception:
+        pass
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest() if secret else ""
+    retries = max(0, min(3, int(target.get("retries", 1))))
+    timeout = max(1, min(30, int(target.get("timeout", 5))))
+    last_status = 0
+    last_error = ""
+    latency_ms = 0
+    for attempt in range(retries + 1):
+        started = time.monotonic()
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"CustomDB-Manager/{APP_VERSION}",
+            "X-CustomDB-Event": event,
+            "X-CustomDB-Delivery": delivery_id,
+            "X-CustomDB-Signature": f"sha256={signature}" if signature else "",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                last_status = int(response.status)
+                last_error = ""
+        except urllib.error.HTTPError as exc:
+            last_status = int(exc.code)
+            last_error = f"HTTP {exc.code}"
+        except Exception as exc:
+            last_status = 0
+            last_error = str(exc)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if 200 <= last_status < 300:
+            break
+        if last_status and last_status < 500:
+            break
+        if attempt < retries:
+            time.sleep(min(0.25 * (attempt + 1), 0.75))
+    delivery_event = "webhook.delivery_succeeded" if 200 <= last_status < 300 else "webhook.delivery_failed"
+    _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
+                             "event": event, "audit_event": delivery_event, "status_code": last_status,
+                             "latency_ms": latency_ms, "error": last_error, "delivery_id": delivery_id})
+
+
+def emit_webhook_event(db: str, event: str, data: dict[str, Any] | None = None, wait: bool = False) -> None:
+    if not db or db == "none":
+        return
+    try:
+        addon_payload = {"event": event, "database": db, "data": data or {}}
+        _addon_enqueue_worker_event(db, event, addon_payload)
+    except Exception:
+        pass
+    workers: list[tuple[subprocess.Popen, float]] = []
+    try:
+        paths = webhook_paths(db)
+        flags = _read_json_object(paths["events"])
+        group = event.split(".", 1)[0] + ".*" if "." in event else "*"
+        if str(flags.get("*", "true")).lower() != "true" or str(flags.get(group, "true")).lower() != "true" or str(flags.get(event, "true")).lower() != "true":
+            return
+        payload = {"event": event, "database": db,
+                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                   "version": APP_VERSION, "data": data or {}}
+        for name, record in webhook_records(db).items():
+            if str(record.get("active", "false")).lower() != "true":
+                continue
+            subscriptions = record.get("events", ["*"])
+            if isinstance(subscriptions, str): subscriptions = [x.strip() for x in subscriptions.split(",") if x.strip()]
+            if not any(webhook_selector_matches(str(selector), event, payload.get("data", {})) for selector in subscriptions):
+                continue
+            delivery_id = uuid.uuid4().hex
+            payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            proc = subprocess.Popen(
+                ["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
+                 db, name, event, payload_json, delivery_id],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, cwd=str(pathlib.Path.cwd()),
+                env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True,
+            )
+            if wait:
+                timeout = max(2, min(125, int(record.get("timeout", 5)) * (int(record.get("retries", 1)) + 1) + 2))
+                workers.append((proc, float(timeout)))
+        for proc, timeout in workers:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError): proc.terminate()
+                with contextlib.suppress(Exception): proc.wait(timeout=1)
+    except Exception:
+        return
+
+
+def webhook_secret_command(db: str, args: list[str]) -> None:
+    if not args or args[0].lower() == "list":
+        records = webhook_secret_records(db)
+        print(f"{CYAN}{BOLD}Webhook HMAC Secrets ({db}):{RESET}")
+        if not records: print("  (No signing secrets registered)")
+        for name, value in records.items():
+            fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            print(f"  - {CYAN}{name}{RESET}: [hidden] (sha256:{fingerprint})")
+        return
+    action = args[0].lower()
+    if action == "add":
+        if len(args) > 2: raise ValueError("Usage: webhook_secret add [secret_id]")
+        records = webhook_secret_records(db)
+        value = getpass.getpass("Enter webhook HMAC signing secret: ").strip()
+        if len(value) < 16 or any(ch in value for ch in "\r\n\x00"):
+            raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
+        if value in records.values(): raise ValueError("This signing secret is already registered.")
+        name = args[1] if len(args) == 2 else ""
+        if name:
+            valid_name(name, "webhook secret identifier")
+            if name in records: raise FileExistsError(f"Webhook secret '{name}' already exists.")
+        else:
+            index = 1
+            while f"webhook_secret_{index}" in records: index += 1
+            name = f"webhook_secret_{index}"
+        records[name] = value
+        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
+        cprint(f"Webhook signing secret registered as '{name}'.")
+        cprint(f"Created parameters: id={name}, minimum_length=16, storage=per-database secrets, value=[hidden]", CYAN)
+        return
+    if action == "remove":
+        if len(args) != 2: raise ValueError("Usage: webhook_secret remove <secret_id>")
+        records = webhook_secret_records(db)
+        name = args[1]
+        if name not in records: raise FileNotFoundError("Webhook signing secret not found.")
+        if any(str(item.get("secret", "")) == name for item in webhook_records(db).values()):
+            raise ValueError("This secret is assigned to a webhook. Reassign or remove that webhook first.")
+        del records[name]
+        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
+        cprint(f"Webhook signing secret '{name}' removed successfully.")
+        return
+    raise ValueError("Usage: webhook_secret <add|remove|list> [secret_id]")
+
+
+def _validate_webhook_record(name: str, url: str, events: list[str], secret_id: str,
+                             retries: int = 1, timeout: int = 5) -> dict[str, Any]:
+    valid_name(name, "webhook name")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Webhook URL must be an absolute HTTP or HTTPS URL.")
+    if not events: events = ["*"]
+    for event in events:
+        pattern = event.partition(":")[0]
+        if pattern not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", pattern) and pattern != "*":
+            raise ValueError(f"Unsupported webhook event selector: {event}")
+        if ":" in event and (not event.partition(":")[2] or "/" in event.partition(":")[2]):
+            raise ValueError(f"Invalid table filter in webhook selector: {event}")
+    if not 0 <= int(retries) <= 3: raise ValueError("Webhook retries must be between 0 and 3.")
+    if not 1 <= int(timeout) <= 30: raise ValueError("Webhook timeout must be between 1 and 30 seconds.")
+    return {"url": url, "events": events, "active": "true", "secret": secret_id,
+            "retries": int(retries), "timeout": int(timeout),
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+def webhook_list(db: str, as_json: bool = False) -> None:
+    records = webhook_records(db)
+    if as_json:
+        print(json.dumps({"status": "success", "database": db, "webhooks": records}, ensure_ascii=False, indent=2))
+        return
+    print(f"{CYAN}{BOLD}Registered Webhooks ({db}):{RESET}")
+    if not records: print("  (No webhooks registered)")
+    for name, record in records.items():
+        print(f"  - {CYAN}{name}{RESET} -> Status: {GREEN if record.get('active') == 'true' else YELLOW}{record.get('active', 'false')}{RESET}, URL: {record.get('url', '')}, Events: {', '.join(record.get('events', []))}")
+
+
+def webhook_setup(db: str, args: list[str]) -> None:
+    if args:
+        if len(args) < 2: raise ValueError("Usage: webhook_setup <name> <url> [events] [secret] [--retries=N]")
+        name, url = args[0], args[1]
+        option_args = [x for x in args[2:] if x.startswith("--")]
+        value_args = [x for x in args[2:] if not x.startswith("--")]
+        events = [x for x in value_args[0].split(",") if x] if value_args else ["*"]
+        secret_id = value_args[1] if len(value_args) >= 2 else ""
+        retries = next((int(x.split("=", 1)[1]) for x in option_args if x.startswith("--retries=")), 1)
+        target = _validate_webhook_record(name, url, events, secret_id, retries)
+    else:
+        show_cli_banner()
+        print(f"{CYAN}{BOLD}      WEBHOOK SETUP FOR: {db}      {RESET}\n")
+        name = prompt_value("Enter Webhook Name")
+        url = prompt_value("Enter Destination URL")
+        events_text = prompt_value("Enter Events (comma-separated or *)", "*")
+        secret_value = getpass.getpass("HMAC signing secret (leave blank to skip): ").strip()
+        secret_id = ""
+        if secret_value:
+            if len(secret_value) < 16 or any(ch in secret_value for ch in "\r\n\x00"):
+                raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
+            secrets_store = webhook_secret_records(db)
+            secret_id = next((key for key, value in secrets_store.items() if hmac.compare_digest(value, secret_value)), "")
+            if not secret_id:
+                index = 1
+                while f"webhook_secret_{index}" in secrets_store: index += 1
+                secret_id = f"webhook_secret_{index}"
+                secrets_store[secret_id] = secret_value
+                atomic_write_json(webhook_paths(db)["secrets"], secrets_store, 0o600)
+        retries = int(prompt_value("Retry attempts (0-3)", "1"))
+        target = _validate_webhook_record(name, url, [x.strip() for x in events_text.split(",") if x.strip()], secret_id, retries)
+    records = webhook_records(db)
+    if name in records: raise FileExistsError(f"Webhook '{name}' already exists.")
+    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
+    records[name] = target
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' registered successfully.")
+    print(f"{CYAN}Created webhook parameters:{RESET}")
+    for key in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = target.get(key, "")
+        if key == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {key}: {value}")
+
+
+def webhook_status(db: str, name: str) -> None:
+    record = webhook_records(db).get(name)
+    if record is None: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    print(f"{CYAN}{BOLD}Webhook Status: {name} ({db}){RESET}")
+    for key in ("url", "active", "events", "secret", "retries", "timeout", "created_at"):
+        value = record.get(key, "")
+        if key == "secret" and value: value = f"{value} (value hidden)"
+        print(f"  - {CYAN}{key}{RESET}: {value}")
+    print("  Recent deliveries:")
+    log_path = webhook_paths(db)["log"]
+    if log_path.exists():
+        entries = []
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]:
+            with contextlib.suppress(json.JSONDecodeError):
+                item = json.loads(line)
+                if item.get("webhook") == name: entries.append(item)
+        for item in entries[-10:]:
+            print(f"    - {item.get('time', '')} | {item.get('event', '')} | HTTP {item.get('status_code', 0)} | {item.get('latency_ms', 0)} ms | {item.get('error', '')}")
+        if not entries: print("    (No delivery history)")
+    else: print("    (No delivery history)")
+
+
+def webhook_configs(db: str, args: list[str]) -> None:
+    if not args: raise ValueError("Usage: webhook_configs <name> [key] [value]")
+    name = args[0]
+    records = webhook_records(db)
+    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    record = records[name]
+    if len(args) == 1:
+        print(f"{CYAN}{BOLD}Webhook Configuration ({name}):{RESET}")
+        for key, value in record.items():
+            shown = f"{value} (hidden)" if key == "secret" and value else value
+            print(f"  - {CYAN}{key}{RESET}: {shown}")
+        print("Use: webhook_configs <name> <url|events|active|secret|retries|timeout> <value>")
+        return
+    if len(args) == 2:
+        key = args[1]
+        if key not in record: raise ValueError(f"Webhook configuration key '{key}' does not exist.")
+        value = record[key]
+        if key == "secret" and value: value = f"{value} [value hidden]"
+        print(f"{key}={value}")
+        return
+    if len(args) != 3: raise ValueError("Usage: webhook_configs <name> <key> <value>")
+    key, value = args[1], args[2]
+    if key == "url":
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc: raise ValueError("Webhook URL must use HTTP or HTTPS.")
+        record[key] = value
+    elif key == "events":
+        record[key] = [x.strip() for x in value.split(",") if x.strip()]
+        _validate_webhook_record(name, record["url"], record[key], str(record.get("secret", "")), int(record.get("retries", 1)))
+    elif key == "active": record[key] = parse_bool(value)
+    elif key == "secret":
+        if value and value not in webhook_secret_records(db): raise ValueError("The selected webhook HMAC secret is not registered.")
+        record[key] = value
+    elif key == "retries":
+        if not value.isdigit() or not 0 <= int(value) <= 3: raise ValueError("retries must be between 0 and 3.")
+        record[key] = int(value)
+    elif key == "timeout":
+        if not value.isdigit() or not 1 <= int(value) <= 30: raise ValueError("timeout must be between 1 and 30 seconds.")
+        record[key] = int(value)
+    else: raise ValueError("Supported keys: url, events, active, secret, retries, timeout.")
+    records[name] = record
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' configuration '{key}' updated successfully.")
+    print(f"{CYAN}Updated webhook parameters:{RESET}")
+    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = records[name].get(param, "")
+        if param == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {param}: {value}")
+
+
+def webhook_edit(db: str, args: list[str]) -> None:
+    if len(args) >= 3:
+        webhook_configs(db, args)
+        return
+    if len(args) != 1: raise ValueError("Usage: webhook_edit <name>")
+    name = args[0]
+    records = webhook_records(db)
+    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    current = records[name]
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      EDIT WEBHOOK: {name}      {RESET}\n")
+    url = prompt_value("Destination URL", current.get("url", ""))
+    events = prompt_value("Events (comma-separated or *)", ",".join(current.get("events", ["*"])))
+    active = parse_bool(prompt_value("Active (true or false)", str(current.get("active", "true"))))
+    secret_id = prompt_value("HMAC Secret ID (optional)", str(current.get("secret", "")))
+    retries = int(prompt_value("Retry attempts (0-3)", str(current.get("retries", 1))))
+    replacement = _validate_webhook_record(name, url, [x.strip() for x in events.split(",") if x.strip()], secret_id, retries,
+                                           int(current.get("timeout", 5)))
+    replacement["active"] = active
+    replacement["created_at"] = current.get("created_at", replacement["created_at"])
+    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
+    records[name] = replacement
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' updated successfully.")
+    print(f"{CYAN}Updated webhook parameters:{RESET}")
+    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = records[name].get(param, "")
+        if param == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {param}: {value}")
+
+
+def webhook_command(db: str, command: str, args: list[str]) -> None:
+    if command == "webhook_setup": webhook_setup(db, args); return
+    if command == "webhook_secret": webhook_secret_command(db, args); return
+    if command == "webhook_events": webhook_event_command(db, args); return
+    if command == "webhook_list": webhook_list(db); return
+    if command == "webhook_status":
+        if len(args) != 1: raise ValueError("Usage: webhook_status <name>")
+        webhook_status(db, args[0]); return
+    if command in ("webhook_start", "webhook_stop"):
+        if len(args) != 1: raise ValueError(f"Usage: {command} <name>")
+        records = webhook_records(db)
+        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        records[args[0]]["active"] = "true" if command == "webhook_start" else "false"
+        webhook_write_records(db, records)
+        cprint(f"Webhook '{args[0]}' {'activated' if command == 'webhook_start' else 'paused'} successfully.")
+        print(f"{CYAN}Updated parameters: name={args[0]}, active={records[args[0]]['active']}{RESET}")
+        return
+    if command == "webhook_delete":
+        if len(args) != 1: raise ValueError("Usage: webhook_delete <name>")
+        records = webhook_records(db)
+        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        del records[args[0]]
+        webhook_write_records(db, records)
+        cprint(f"Webhook '{args[0]}' deleted successfully.")
+        return
+    if command == "webhook_configs": webhook_configs(db, args); return
+    if command == "webhook_edit": webhook_edit(db, args); return
+    if command == "webhook_test":
+        if len(args) != 1: raise ValueError("Usage: webhook_test <name>")
+        record = webhook_records(db).get(args[0])
+        if record is None: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        target = dict(record)
+        target["active"] = "true"
+        payload = {"event": "webhook.ping", "database": db,
+                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                   "version": APP_VERSION, "data": {"test": True, "webhook": args[0]}}
+        delivery_id = uuid.uuid4().hex
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
+                          db, args[0], "webhook.ping", payload_json, delivery_id],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, cwd=str(pathlib.Path.cwd()),
+                         env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True)
+        cprint(f"Test event queued for webhook '{args[0]}'.", CYAN)
+        return
+    raise ValueError(f"Unknown webhook command: {command}")
+
+
+def parse_interval(value: str) -> int:
+    m = re.fullmatch(r"\s*(\d+)\s*(sec|s|min|m|h|d|w|y)?\s*", value.lower())
+    if not m:
+        raise ValueError("Invalid interval. Use values such as 30sec, 5min, 1h, 1d or 1w.")
+    n = int(m.group(1))
+    unit = m.group(2) or "sec"
+    factors = {"sec": 1, "s": 1, "min": 60, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
+    if n < 1:
+        raise ValueError("Interval must be greater than zero.")
+    return n * factors[unit]
+
+
+def parse_bool(value: str) -> str:
+    v = value.lower()
+    if v not in ("true", "false"):
+        raise ValueError("Value must be 'true' or 'false'.")
+    return v
+
+
+def key_records(db: str) -> list[tuple[str, str]]:
+    d = ensure_db_layout(db)
+    result = []
+    for line in read_kv(d["keys_cfg"]).items():
+        k, v = line
+        if k.startswith("secret_key_") and v:
+            result.append((k, v))
+    return result
+
+
+def write_key_records(db: str, records: list[tuple[str, str]]) -> None:
+    d = ensure_db_layout(db)
+    write_kv(d["keys_cfg"], {k: v for k, v in records}, 0o600)
+
+
+def register_key(db: str, value: str) -> None:
+    if not value or any(ch in value for ch in "\n=/\r"):
+        raise ValueError("API keys cannot contain '/', '=' or line breaks.")
+    records = key_records(db)
+    if any(existing == value for _, existing in records): return
+    idx = 1
+    names = {name for name, _ in records}
+    while f"secret_key_{idx}" in names: idx += 1
+    records.append((f"secret_key_{idx}", value))
+    write_key_records(db, records)
+
+
+def resolve_key(db: str, raw: str) -> str:
+    for name, value in key_records(db):
+        if raw == name:
+            return value
+    return raw
+
+
+def show_keys(db: str) -> None:
+    records = key_records(db)
+    print(f"{CYAN}{BOLD}Configured API Secret Keys ({db}):{RESET}")
+    if not records:
+        print("  (No secret keys found)")
+    for name, value in records:
+        fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+        print(f"  - {CYAN}{name}{RESET}: [hidden] (sha256:{fingerprint})")
+
+
+def api_cfg_path(db: str, api_type: str) -> pathlib.Path:
+    if api_type not in ("public", "secret"):
+        raise ValueError("API type must be 'public' or 'secret'.")
+    return ensure_db_layout(db)["api"] / api_type / "api.cfg"
+
+
+def read_kv(path: pathlib.Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    if path.exists():
+        payload = _read_secret_aware_bytes(path)
+        for raw in payload.decode("utf-8", errors="replace").splitlines():
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                data[k.strip()] = v.strip()
+    return data
+
+
+def write_kv(path: pathlib.Path, data: dict[str, str], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, "".join(f"{k}={v}\n" for k, v in data.items()), mode)
+
+
+def api_pair(db: str, api_type: str) -> tuple[str, str]:
+    cfg = read_kv(api_cfg_path(db, api_type))
+    k1 = cfg.get("SecretKey1", "")
+    k2 = cfg.get("SecretKey2", "")
+    if not k1 or not k2 or hmac.compare_digest(k1, k2):
+        raise ValueError(f"API ({api_type}) must have two different secret keys configured.")
+    return k1, k2
+
+
+def api_prefix(cfg: dict[str, str]) -> str:
+    name = cfg.get("Name", "api")
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip()).strip("-._") or "api"
+    return "/customdb/" + urllib.parse.quote(slug, safe="-._")
+
+
+def _parse_page_integer(value: Any, label: str, default: int | None, maximum: int) -> int | None:
+    if value is None or value == "": return default
+    try: number = int(value)
+    except (TypeError, ValueError): raise ValueError(f"{label} must be an integer.")
+    if number < 0 or number > maximum: raise ValueError(f"{label} must be between 0 and {maximum}.")
+    return number
+
+
+def _http_endpoint_command(path: str, params: dict[str, Any], body: dict[str, Any]) -> tuple[str | None, list[str]]:
+    parts = [urllib.parse.unquote(x) for x in path.strip("/").split("/") if x]
+    if not parts: return None, []
+    command = parts[0]
+    allowed = {
+        "describe", "dump_db", "show_tables", "show_columns", "search", "index", "rename_table", "create_column",
+        "drop_column", "rename_column", "update", "import", "export", "backup", "backups",
+        "backup_restore", "backup_delete", "backup_schedule", "backup_configs", "api_status", "api_start",
+        "api_stop", "api_delete", "api_setup", "api_edit", "api_permissions", "api_key",
+        "webhook_list", "webhook_setup", "webhook_status", "webhook_start", "webhook_stop",
+        "webhook_delete", "webhook_configs", "webhook_test", "webhook_edit",
+        "webhook_events", "webhook_secret", "conn_status", "conn_delete", "conn_test",
+        "conn_setup", "conn_edit", "conn_configs", "conn_list", "conn_secret", "system_process",
+        "addon_list", "addon_status", "addon_start", "addon_stop", "addon_delete", "addon_install",
+        "addon_enable", "addon_disable", "addon_configs", "addon_secret",
+    }
+    if command not in allowed: return None, []
+    args = parts[1:]
+    if command in ("describe", "dump_db"):
+        args = []
+    elif "args" in body:
+        raw = body["args"]
+        if isinstance(raw, list): args = [str(x) for x in raw]
+        elif isinstance(raw, str): args = shlex.split(raw)
+        else: raise ValueError("Request field 'args' must be a string or array.")
+    elif command == "search": args += [str(params.get("column", "")), str(params.get("value", ""))]
+    elif command == "update": args += [str(params.get("column", "")), str(params.get("old", "")), str(params.get("new", ""))]
+    elif command in ("create_column", "drop_column", "rename_column"):
+        if not args and params.get("table"): args.append(str(params["table"]))
+        if params.get("column"): args.append(str(params["column"]))
+        if command == "rename_column" and params.get("new_column"): args.append(str(params["new_column"]))
+    elif command == "import":
+        source = params.get("path") or params.get("source")
+        if not args and source: args.append(str(source))
+        if str(params.get("dry_run", "false")).lower() == "true": args.append("--dry-run")
+    elif command == "export":
+        destination = params.get("path") or params.get("destination")
+        if destination: args.append(str(destination))
+        else: args.append(str(DB_ROOT / "__ACTIVE_DATABASE__" / "exports"))
+        if params.get("format"): args.extend(["--format", str(params["format"])])
+        if str(params.get("force", "false")).lower() == "true": args.append("--force")
+    elif command == "backup":
+        if params.get("name"): args.append(str(params["name"]))
+        if str(params.get("force", "false")).lower() == "true": args.append("--force")
+    elif command in ("backup_restore", "backup_delete", "webhook_status", "webhook_start", "webhook_stop", "webhook_delete", "webhook_configs", "webhook_test", "webhook_edit"):
+        if not args and params.get("name"): args.append(str(params["name"]))
+        if command in ("webhook_configs", "webhook_edit"):
+            if params.get("key"): args.append(str(params["key"]))
+            if params.get("value") is not None: args.append(str(params["value"]))
+    elif command == "backup_schedule":
+        if not args and params.get("function"):
+            args = [str(params["function"]), str(params.get("enabled", ""))]
+        if args and params.get("interval"): args.append(str(params["interval"]))
+    elif command == "backup_configs":
+        if not args and params.get("key"): args.append(str(params["key"]))
+        if params.get("value") is not None: args.append(str(params["value"]))
+    elif command in ("api_status", "api_start", "api_stop", "api_delete", "api_setup", "api_edit"):
+        api_type = str(params.get("api_type", args[0] if args else "public"))
+        if command in ("api_setup", "api_edit") and not args:
+            values = [api_type, str(params.get("name", "api")), str(params.get("protocol", "http")),
+                      str(params.get("address", "localhost")), str(params.get("port", "8080")),
+                      str(params.get("debug", "true")), str(params.get("key1", "")), str(params.get("key2", "")),
+                      str(params.get("allow_query_key", "false")), str(params.get("read_only", "false")),
+                      str(params.get("remote_access", "false"))]
+            args = values
+        elif not args: args = [api_type]
+    elif command == "api_permissions":
+        if not args: args = [str(params.get("permission", "")), str(params.get("enabled", ""))]
+    elif command == "api_key":
+        if not args: args = [str(params.get("action", "list"))]
+        if params.get("key"): args.append(str(params["key"]))
+    elif command == "webhook_setup":
+        if not args: args = [str(params.get("name", "")), str(params.get("url", "")), str(params.get("events", "*"))]
+        if params.get("secret"): args.append(str(params["secret"]))
+        if params.get("retries") is not None: args.append(f"--retries={params['retries']}")
+    elif command in ("webhook_events",):
+        if not args: args = [str(params.get("event", "")), str(params.get("enabled", ""))]
+    elif command == "webhook_secret":
+        if not args: args = [str(params.get("action", "list"))]
+        if params.get("secret"): args.append(str(params["secret"]))
+    elif command in ("conn_status", "conn_test", "conn_delete"):
+        if not args and params.get("name"): args = [str(params["name"])]
+    elif command in ("conn_setup", "conn_edit"):
+        if not args and params.get("name"):
+            args = [str(params["name"]), str(params.get("url", "")), str(params.get("auth_file", ""))]
+    elif command == "conn_configs":
+        if not args and params.get("name"): args = [str(params["name"])]
+        if params.get("key"): args.append(str(params["key"]))
+        if params.get("value") is not None: args.append(str(params["value"]))
+    elif command == "conn_secret":
+        if not args: args = [str(params.get("action", "list"))]
+        if params.get("secret_id"): args.append(str(params["secret_id"]))
+    elif command == "system_process" and not args:
+        action = str(params.get("action", "list")).lower()
+        if action == "kill": args = ["kill", str(params.get("process", params.get("name", "")))]
+    elif command == "addon_list":
+        if str(params.get("available", "false")).lower() == "true" and "--available" not in args: args.append("--available")
+        if str(params.get("json", "false")).lower() == "true" and "--json" not in args: args.append("--json")
+    elif command in {"addon_status", "addon_start", "addon_stop", "addon_delete", "addon_enable", "addon_disable"}:
+        if not args and params.get("name"): args.append(str(params["name"]))
+    elif command == "addon_install":
+        if not args and (params.get("source") or params.get("name")): args.append(str(params.get("source") or params.get("name")))
+    elif command == "addon_configs":
+        if not args and params.get("name"): args = [str(params["name"])]
+        if params.get("key") is not None: args.append(str(params["key"]))
+        if params.get("value") is not None: args.append(str(params["value"]))
+    elif command == "addon_secret":
+        if not args and params.get("name"): args = [str(params["name"]), str(params.get("action", "list"))]
+        if len(args) < 3 and params.get("key"): args.append(str(params["key"]))
+    if command in ("backup_restore", "backup_delete") and "--force" not in args:
+        if str(params.get("force", "false")).lower() == "true":
+            args.append("--force")
+        else:
+            raise ValueError(f"API requests for {command} must explicitly include force=true or --force; interactive confirmations are not available over HTTP.")
+    if command == "webhook_edit" and len(args) < 3:
+        raise ValueError("HTTP webhook_edit requires name, key, and value; interactive prompts are available only in the CLI.")
+    return command, args
+
+
+def _http_is_write(path: str, params: dict[str, Any], body: dict[str, Any]) -> bool:
+    parts = [urllib.parse.unquote(x) for x in path.strip("/").split("/") if x]
+    if not parts:
+        return False
+    command = parts[0]
+    args = parts[1:]
+    if isinstance(body.get("args"), list):
+        args = [str(x) for x in body["args"]]
+    elif isinstance(body.get("args"), str):
+        args = shlex.split(body["args"])
+    if command in {"insert", "insert_into", "create_table", "drop_table", "rename_table", "create_column",
+                   "drop_column", "rename_column", "update", "delete_from", "delete_record", "backup",
+                   "backup_restore", "backup_delete", "api_setup", "api_edit", "api_start", "api_stop",
+                   "api_delete", "webhook_setup", "webhook_start", "webhook_stop", "webhook_delete",
+                   "webhook_edit", "webhook_events", "webhook_test", "export",
+                   "conn_setup", "conn_edit", "conn_delete", "addon_start", "addon_stop", "addon_delete",
+                   "addon_install", "addon_enable", "addon_disable"}:
+        return True
+    if command == "addon_configs": return len(args) >= 3 or (bool(params.get("key")) and params.get("value") is not None)
+    if command == "addon_secret": return len(args) >= 2 and str(args[1]).lower() in {"add", "remove"}
+    if command == "import":
+        return str(params.get("dry_run", body.get("dry_run", "false"))).lower() != "true" and "--dry-run" not in args
+    if command == "index":
+        return len(args) > 1 and args[1].lower() != "status"
+    if command == "backup_schedule":
+        return len(args) >= 2 or bool(params.get("function") and params.get("enabled"))
+    if command == "backup_configs":
+        return len(args) >= 2 or bool(params.get("key") and params.get("value") is not None)
+    if command == "api_permissions":
+        return len(args) >= 2 or bool(params.get("permission") and params.get("enabled") is not None)
+    if command == "api_key":
+        action = (args[0] if args else str(params.get("action", "list"))).lower()
+        return action in {"add", "remove"}
+    if command == "webhook_configs":
+        return len(args) >= 3 or bool(params.get("key") and params.get("value") is not None)
+    if command == "webhook_secret":
+        action = (args[0] if args else str(params.get("action", "list"))).lower()
+        return action in {"add", "remove"}
+    if command == "conn_configs":
+        return len(args) >= 3 or bool(params.get("key") and params.get("value") is not None)
+    if command == "conn_secret":
+        action = (args[0] if args else str(params.get("action", "list"))).lower()
+        return action in {"add", "remove"}
+    if command == "system_process":
+        return (bool(args and args[0].lower() == "kill")
+                or str(params.get("action", "")).lower() == "kill")
+    return False
+
+
+def api_system_process(db: str, args: list[str]) -> dict[str, Any]:
+    d = ensure_db_layout(db)
+    process_files = {
+        "public": d["api"] / "public" / "api.pid",
+        "secret": d["api"] / "secret" / "api.pid",
+        "backup": d["secrets"] / "backup_backup.pid",
+        "backup_delete": d["secrets"] / "backup_backup_delete.pid",
+    }
+    if not args:
+        processes = []
+        for name, pid_file in process_files.items():
+            running = process_alive(pid_file)
+            if running:
+                processes.append({"name": name, "status": "running", "pid": pid_value(pid_file)})
+        if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+            for addon_dir in ADDON_ROOT.iterdir():
+                if addon_dir.is_dir() and not addon_dir.is_symlink():
+                    pid_file = addon_dir / "worker.pid"
+                    if process_alive(pid_file):
+                        meta = {}
+                        with contextlib.suppress(Exception): meta = json.loads(process_meta_path(pid_file).read_text(encoding="utf-8"))
+                        processes.append({"name": f"addon:{addon_dir.name}", "status": "running", "pid": pid_value(pid_file),
+                                          "DBM_PROCESS_TOKEN": "verified" if meta.get("token") and process_token_pids(str(meta["token"])) else "unverified"})
+        emit_webhook_event(db, "system.process_listed", {"source": "api", "count": len(processes)})
+        return {"status": "success", "database": db, "processes": processes}
+    if len(args) != 2 or args[0].lower() != "kill":
+        raise ValueError("Usage: /system_process or /system_process/kill/<public|secret|backup|backup_delete|pid>")
+    target = args[1]
+    if target.startswith("addon:"):
+        addon_id = _addon_id(target.split(":", 1)[1])
+        stopped = stop_pid_file(_addon_worker_pid_path(addon_id))
+        if not stopped: raise FileNotFoundError(f"Addon worker '{addon_id}' was not found in the workspace.")
+        emit_webhook_event(db, "system.process_killed", {"process": target})
+        return {"status": "success", "database": db, "message": f"Managed process '{target}' terminated successfully."}
+    matches = []
+    for name, pid_file in process_files.items():
+        if target == name or (target.isdigit() and pid_value(pid_file) == int(target)):
+            matches.append((name, pid_file))
+    if len(matches) != 1:
+        raise FileNotFoundError(f"Managed process '{target}' was not found in active database '{db}'.")
+    name, pid_file = matches[0]
+    stopped = stop_backup_worker(db, name) if name in ("backup", "backup_delete") else stop_pid_file(pid_file)
+    if not stopped:
+        raise RuntimeError(f"Managed process '{name}' could not be terminated.")
+    emit_webhook_event(db, "system.process_killed", {"process": name})
+    return {"status": "success", "database": db, "message": f"Managed process '{name}' terminated successfully."}
+
+
+def server_main(db: str, api_type: str) -> None:
+    d = ensure_db_layout(db)
+    cfg_file = api_cfg_path(db, api_type)
+    cfg = read_kv(cfg_file)
+    if not cfg:
+        raise RuntimeError(f"API ({api_type}) is not configured.")
+    key1, key2 = api_pair(db, api_type)
+    port = int(cfg.get("Port", "8080"))
+    address = cfg.get("Address", "localhost") or "localhost"
+    proto = cfg.get("Protocol", "http").lower()
+    debug = cfg.get("ApiDebug", "true").lower() == "true"
+    base_path = api_prefix(cfg)
+    tables_dir = d["tables"]
+    perm_file = d["api"] / "public" / "permissions.cfg"
+
+    server_started_at = time.monotonic()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "CustomDB/1.0.4"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Avoid logging query strings: the URL contains the two credentials.
+            sys.stderr.write(f"{self.client_address[0]} - {self.command} request\n")
+
+        def send_json(self, code: int, data: dict[str, Any]) -> None:
+            if debug:
+                if "message" in data:
+                    data["message"] += " - Powered by Afonso Carreira.Inc"
+                else:
+                    data["message"] = "Powered by Afonso Carreira.Inc"
+                data["api_type"] = api_type
+            payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def send_html(self, code: int, data: dict[str, Any]) -> None:
+            tables = data.get("tables", [])
+            table_items = "".join(f"<li>📁 &nbsp; {html.escape(str(t))}</li>" for t in tables)
+            if not table_items: table_items = "<li>(No tables found)</li>"
+            footer_html = '<div class="footer">Powered by Afonso Carreira.Inc</div>' if debug else ""
+            type_html = f"<p><strong>API Type:</strong> <code>{html.escape(api_type.upper())}</code></p>" if debug else ""
+            message = html.escape(str(data.get("message", "Database API running successfully!")))
+            payload_data = html.escape(json.dumps(data, indent=2, ensure_ascii=False))
+            html_doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Database API Dashboard</title>
+<style>body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 30px; }}
+.container {{ max-width: 850px; margin: 0 auto; background: #1e293b; padding: 40px; border-radius: 12px; border: 1px solid #334155; }}
+h1 {{ color: #38bdf8; border-bottom: 2px solid #334155; padding-bottom: 12px; }}
+pre {{ background: #0f172a; padding: 20px; border-radius: 8px; overflow-x: auto; color: #38bdf8; border: 1px solid #334155; }}
+ul {{ list-style-type: none; padding: 0; }} li {{ background: #334155; margin: 8px 0; padding: 12px 16px; border-radius: 6px; }}
+.status-box {{ background: #064e3b; border: 1px solid #059669; color: #34d399; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; }}
+.footer {{ margin-top: 20px; text-align: center; color: #38bdf8; font-weight: bold; }}</style></head>
+<body><div class="container"><h1>Database Server Dashboard <span>{html.escape(db)}</span></h1>
+<div class="status-box">✓ {message}</div>{type_html}<p><strong>Protocol:</strong> <code>{html.escape(proto.upper())}</code></p>
+<h3>Active Database Tables:</h3><ul>{table_items}</ul><h3>Output (JSON):</h3><pre>{payload_data}</pre>{footer_html}
+</div></body></html>"""
+            body = html_doc.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def permission(self, name: str) -> bool:
+            if api_type == "secret":
+                return True
+            permissions = read_kv(perm_file)
+            return permissions.get(name, "false").lower() == "true"
+
+        def authenticate(self, parsed: urllib.parse.SplitResult) -> bool:
+            """Authenticate with Authorization: Bearer key1/key2 or legacy ?key=.
+
+            A supplied but malformed Authorization header is rejected instead of
+            silently falling back to query credentials. This prevents ambiguous
+            mixed-auth requests and keeps credentials out of URLs when headers
+            are available.
+            """
+            header_value = (self.headers.get("Authorization", "") or "").strip()
+            if header_value:
+                pieces = header_value.split(None, 1)
+                if len(pieces) != 2 or pieces[0].casefold() != "bearer":
+                    return False
+                credential = urllib.parse.unquote(pieces[1].strip())
+            else:
+                if cfg.get("AllowQueryKey", "false").lower() != "true":
+                    return False
+                values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("key", [])
+                if len(values) != 1:
+                    return False
+                credential = values[0]
+
+            separator = next((sep for sep in ("/", ":", ",") if sep in credential), None)
+            if separator is None:
+                return False
+            first, second = credential.split(separator, 1)
+            if not first or not second:
+                return False
+            return (hmac.compare_digest(first.strip(), key1)
+                    and hmac.compare_digest(second.strip(), key2))
+
+        def do_GET(self) -> None: self._handle_api("GET")
+        def do_POST(self) -> None: self._handle_api("POST")
+        def do_PUT(self) -> None: self._handle_api("PUT")
+        def do_DELETE(self) -> None: self._handle_api("DELETE")
+
+        def _remote_authorized(self) -> tuple[bool, dict[str, Any]]:
+            if cfg.get("RemoteAccess", "false").lower() != "true":
+                return False, {}
+            state_path = _remote_access_state_path(db, api_type)
+            try:
+                state = _read_json_object(state_path)
+            except Exception:
+                return False, {}
+            supplied = (self.headers.get("X-CDBM-Authorization", "") or "").strip()
+            instance = (self.headers.get("X-CDBM-Instance", "") or "").strip()
+            try:
+                decoded = base64.b64decode(supplied, validate=True)
+            except Exception:
+                return False, state
+            digest = hashlib.sha256(decoded).hexdigest()
+            return (not state.get("revoked", False)
+                    and hmac.compare_digest(digest, str(state.get("auth_key_sha256", "")))
+                    and hmac.compare_digest(instance, str(state.get("instance_id", "")))), state
+
+        def _handle_remote_endpoint(self, method: str, path: str) -> bool:
+            if path not in ("/_remote/handshake", "/_remote/execute"):
+                return False
+            authorized, state = self._remote_authorized()
+            if not authorized:
+                emit_webhook_event(db, "conn.handshake_failed", {"api_type": api_type, "endpoint": path})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "status_code": 401})
+                self.send_json(401, {"status": "error", "error": "Remote authorization failed or remote-access is disabled."})
+                return True
+            if path == "/_remote/handshake":
+                if method != "GET":
+                    emit_webhook_event(db, "conn.handshake_failed", {"api_type": api_type, "reason": "method_not_allowed"})
+                    emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 405})
+                    self.send_json(405, {"status": "error", "error": "Remote handshake accepts GET only."})
+                    return True
+                emit_webhook_event(db, "conn.handshake_succeeded", {"api_type": api_type})
+                emit_webhook_event(db, "api.request_succeeded", {"api_type": api_type, "endpoint": path, "method": method})
+                self.send_json(200, {"status": "success", "remote_access": True,
+                                     "instance_id": state.get("instance_id"), "database": db,
+                                     "api_type": api_type, "scope": state.get("scope", [])})
+                return True
+            if method != "POST":
+                emit_webhook_event(db, "conn.remote_command_failed", {"api_type": api_type, "reason": "method_not_allowed"})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 405})
+                self.send_json(405, {"status": "error", "error": "Remote execution accepts POST only."})
+                return True
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                emit_webhook_event(db, "conn.remote_command_failed", {"api_type": api_type, "reason": "invalid_content_length"})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 400})
+                self.send_json(400, {"status": "error", "error": "Remote request Content-Length must be an integer."})
+                return True
+            if length <= 0 or length > 2_000_000:
+                emit_webhook_event(db, "conn.remote_command_failed", {"api_type": api_type, "reason": "invalid_content_length", "content_length": length})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method,
+                                                                "status_code": 413 if length > 2_000_000 else 400})
+                self.send_json(413 if length > 2_000_000 else 400, {"status": "error", "error": "Remote request body is missing or exceeds 2 MiB."})
+                return True
+            try:
+                request_data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(request_data, dict): raise ValueError("Remote request must be a JSON object.")
+                command = str(request_data.get("command", ""))
+                args = request_data.get("args", [])
+                if command not in REMOTE_COMMANDS or not isinstance(args, list) or any(not isinstance(x, str) for x in args):
+                    raise PermissionError("Remote command is outside the authorised command allow-list.")
+                required_scope = remote_command_scope(command, args)
+                if not required_scope or required_scope not in state.get("scope", []):
+                    raise PermissionError(f"The CDBM authorization scope does not permit '{command}'.")
+                if command in {"backup_restore", "backup_delete"} and "--force" not in args:
+                    raise PermissionError(f"Remote '{command}' requires the explicit --force flag.")
+                if command == "export" and not args:
+                    raise PermissionError("Remote export requires an explicit destination path.")
+                if command == "import" and not args:
+                    raise PermissionError("Remote import requires an explicit source path.")
+                if command == "index" and len(args) > 1 and args[1].lower() not in {"status", "on", "off", "rebuild"}:
+                    raise PermissionError("Unsupported remote index operation.")
+                request_json = json.dumps({"command": command, "args": args}, ensure_ascii=False, separators=(",", ":"))
+                emit_webhook_event(db, "conn.remote_command_started", {"command": command, "source_instance": self.headers.get("X-CDBM-Instance", "")})
+                child = subprocess.run(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--remote-exec", db, request_json],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, timeout=60, cwd=str(pathlib.Path.cwd()),
+                                       env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True)
+                output = re.sub(r"\x1b\[[0-9;]*m", "", child.stdout or "").strip()
+                if child.returncode != 0:
+                    emit_webhook_event(db, "conn.remote_command_failed", {"command": command, "return_code": child.returncode,
+                                                                           "error": output or "Remote command failed."})
+                    emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path,
+                                                                   "method": method, "status_code": 400, "command": command})
+                    self.send_json(400, {"status": "error", "return_code": child.returncode,
+                                         "command": command, "output": output, "error": output or "Remote command failed."})
+                else:
+                    emit_webhook_event(db, "conn.remote_command_succeeded", {"command": command, "source_instance": self.headers.get("X-CDBM-Instance", "")})
+                    emit_webhook_event(db, "api.request_succeeded", {"remote": True, "command": command})
+                    self.send_json(200, {"status": "success", "return_code": 0, "command": command, "output": output})
+            except PermissionError as exc:
+                emit_webhook_event(db, "conn.remote_command_failed", {"command": request_data.get("command", "") if 'request_data' in locals() else "", "error": str(exc)})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method,
+                                                                "status_code": 403, "error": str(exc)})
+                self.send_json(403, {"status": "error", "error": str(exc)})
+            except subprocess.TimeoutExpired:
+                emit_webhook_event(db, "conn.remote_command_failed", {"error": "Remote command timed out."})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 504})
+                self.send_json(504, {"status": "error", "error": "Remote command timed out."})
+            except Exception as exc:
+                emit_webhook_event(db, "conn.remote_command_failed", {"error": str(exc)})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method,
+                                                                "status_code": 400, "error": str(exc)})
+                self.send_json(400, {"status": "error", "error": str(exc)})
+            return True
+
+        def _handle_api(self, method: str) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            if path == base_path or path == base_path + "/":
+                path = "/"
+            elif path.startswith(base_path + "/"):
+                path = path[len(base_path):]
+            else:
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": parsed.path, "method": method, "status_code": 404})
+                self.send_json(404, {"status": "error", "error": "Invalid API base path."})
+                return
+            path = path.rstrip("/") or "/"
+            if self._handle_remote_endpoint(method, path):
+                return
+            if not self.authenticate(parsed):
+                emit_webhook_event(db, "api.auth_failed", {"api_type": api_type})
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 401})
+                self.send_json(401, {"status": "error", "error": "Unauthorized: use Authorization: Bearer <key1>/<key2>. Query-key authentication is disabled unless AllowQueryKey=true."})
+                return
+            if api_type == "public":
+                now = time.monotonic()
+                with self.server.rate_limit_lock:
+                    recent = self.server.requests_by_ip
+                    arr = [t for t in recent.get(self.client_address[0], []) if now - t < 5]
+                    if len(arr) >= 10:
+                        emit_webhook_event(db, "api.rate_limited", {"api_type": api_type})
+                        emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 429})
+                        self.send_json(429, {"status": "error", "error": "Rate limit exceeded."})
+                        return
+                    arr.append(now)
+                    recent[self.client_address[0]] = arr
+            body: dict[str, Any] = {}
+            if method in ("POST", "PUT"):
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except ValueError:
+                    emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": 400, "error": "Invalid Content-Length."})
+                    self.send_json(400, {"status": "error", "error": "Content-Length must be an integer."})
+                    return
+                if length < 0 or length > 2_000_000:
+                    status_code = 413 if length > 2_000_000 else 400
+                    emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method, "status_code": status_code, "error": "Invalid request body size."})
+                    self.send_json(status_code, {"status": "error", "error": "Request body is invalid or too large."})
+                    return
+                raw = self.rfile.read(length) if length else b""
+                if raw:
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                        if not isinstance(body, dict): body = {"data": body}
+                    except Exception:
+                        body = {"raw_body": raw.decode("utf-8", errors="ignore")}
+            query = {k: v[0] if len(v) == 1 else v for k, v in urllib.parse.parse_qs(parsed.query).items() if k != "key"}
+            params = {**query, **body}
+            out: dict[str, Any] = {"status": "success", "database": db, "method": method,
+                                   "endpoint": path, "protocol": proto}
+            code = 200
+            try:
+                first_segment = path.strip("/").split("/", 1)[0]
+                blocked_endpoints = {"create_database", "drop_database", "rename_database", "show_databases", "use", "system_terminate", "api_request"}
+                if first_segment.startswith("conn_") and api_type != "secret":
+                    raise PermissionError("Connection-management endpoints are available only through the authenticated secret API.")
+                if first_segment.startswith("addon_") and api_type != "secret":
+                    raise PermissionError("Addon-management endpoints are available only through the authenticated secret API.")
+                if first_segment in blocked_endpoints:
+                    raise PermissionError(f"API restriction: endpoint '{path}' is not available. The API is scoped to the currently selected database.")
+                write_operation = _http_is_write(path, params, body)
+                if api_type == "public" and cfg.get("ReadOnly", "false").lower() == "true" and write_operation:
+                    raise PermissionError("Public API is in read-only mode; write operations are disabled.")
+                if write_operation and method == "GET":
+                    code = 405
+                    raise PermissionError("Write endpoints require POST, PUT, or DELETE.")
+                if path in ("/", "/status"):
+                    tables = sorted(p.name for p in tables_dir.iterdir() if p.is_dir())
+                    out.update({"message": "Database API running successfully!", "tables": tables,
+                                "base_path": base_path})
+                    accept_header = self.headers.get("Accept", "")
+                    if "text/html" in accept_header or path == "/":
+                        emit_webhook_event(db, "api.request_succeeded", {"api_type": api_type, "endpoint": path, "method": method})
+                        self.send_html(code, out)
+                        return
+                elif path == "/dump_db":
+                    if not self.permission("dump_db"): raise PermissionError("Permission denied for 'dump_db'.")
+                    meta_file = d["base"] / f"{db}.db"
+                    metadata: Any = meta_file.read_text(encoding="utf-8") if meta_file.exists() else ""
+                    with contextlib.suppress(Exception): metadata = json.loads(metadata)
+                    out.update({"message": f"Universal database dump for '{db}'.", "metadata": metadata,
+                                "tables": sorted(p.name for p in tables_dir.iterdir() if p.is_dir())})
+                    emit_webhook_event(db, "database.dumped", {"database": db})
+                elif path == "/describe":
+                    if not self.permission("describe"): raise PermissionError("Permission denied for 'describe'.")
+                    meta_file = d["base"] / f"{db}.db"
+                    try: metadata = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+                    except Exception: metadata = {}
+                    table_summaries = [table_metrics(db, item.name) for item in sorted(tables_dir.iterdir(), key=lambda item: item.name.casefold()) if item.is_dir() and not item.is_symlink()]
+                    out.update({"metadata": metadata, "tables": table_summaries, "table_count": len(table_summaries)})
+                    emit_webhook_event(db, "database.described", {"database": db, "source": "api"})
+                elif path == "/show_tables":
+                    if not self.permission("show_tables"): raise PermissionError("Permission denied for 'show_tables'.")
+                    out["tables"] = sorted(p.name for p in tables_dir.iterdir() if p.is_dir())
+                    emit_webhook_event(db, "table.listed", {"tables": out["tables"], "source": "api"})
+                elif path.startswith(("/select_from/", "/select/")):
+                    if not self.permission("select_from"): raise PermissionError("Permission denied for 'select_from'.")
+                    table = valid_name(urllib.parse.unquote(path.rstrip("/").split("/")[-1]), "table name")
+                    cols, rows, _ = read_table(db, table)
+                    filter_column = query.get("column")
+                    filter_value = query.get("value")
+                    if filter_column is not None:
+                        if filter_column not in cols: raise ValueError(f"Column '{filter_column}' does not exist.")
+                        rows = search_rows(db, table, filter_column, str(filter_value if filter_value is not None else ""), cols, rows)
+                    total = len(rows)
+                    limit = _parse_page_integer(query.get("limit"), "limit", default=None, maximum=100000)
+                    offset = _parse_page_integer(query.get("offset"), "offset", default=0, maximum=10**9)
+                    rows = rows[offset:offset + limit] if limit is not None else rows[offset:]
+                    out.update({"table": table, "columns": cols, "records": rows, "total": total,
+                                "limit": limit, "offset": offset})
+                    emit_webhook_event(db, "record.queried", {"table": table, "limit": limit, "offset": offset})
+                elif path.startswith(("/insert_into/", "/insert/")):
+                    if not self.permission("insert_into"): raise PermissionError("Permission denied for 'insert_into'.")
+                    table = valid_name(urllib.parse.unquote(path.rstrip("/").split("/")[-1]), "table name")
+                    values = params.get("data") or params.get("record") or body.get("raw_body")
+                    if values is None or values == "": raise ValueError("Missing data to insert.")
+                    # api_append_record holds the table's RLock + flock across
+                    # schema lookup, ID allocation, shard write and manifest publish.
+                    inserted = api_append_record(db, table, values)
+                    out.update({"message": f"Data successfully appended to table '{table}'.",
+                                "inserted_data": inserted, "append_only": True,
+                                "storage": "locked_atomic"})
+                    emit_webhook_event(db, "record.inserted", {"table": table, "record_id": inserted[0] if inserted else ""})
+                elif path.startswith("/create_table/"):
+                    if not self.permission("create_table"): raise PermissionError("Permission denied for 'create_table'.")
+                    table = valid_name(path.rstrip("/").split("/")[-1], "table name")
+                    tdir = tables_dir / table
+                    with file_lock(d["base"] / ".schema.lock"):
+                        if tdir.exists(): code = 409; raise FileExistsError(f"Table '{table}' already exists.")
+                        tdir.mkdir(parents=True)
+                        atomic_write_text(tdir / "columns", "id\n", 0o600)
+                        (tdir / "tables").touch()
+                        atomic_write_text(tdir / ".index_enabled", "true\n", 0o600)
+                        atomic_write_text(tdir / ".next_id", "1\n", 0o600)
+                    out["message"] = f"Table '{table}' created successfully."
+                    emit_webhook_event(db, "table.created", {"table": table})
+                elif path.startswith("/drop_table/"):
+                    if not self.permission("drop_table"): raise PermissionError("Permission denied for 'drop_table'.")
+                    table = valid_name(path.rstrip("/").split("/")[-1], "table name")
+                    tdir = tables_dir / table
+                    with file_lock(d["base"] / ".schema.lock"):
+                        if not tdir.is_dir(): code = 404; raise FileNotFoundError(f"Table '{table}' does not exist.")
+                        with table_lock(tdir):
+                            shutil.rmtree(tdir)
+                    out["message"] = f"Table '{table}' dropped successfully."
+                    emit_webhook_event(db, "table.dropped", {"table": table})
+                elif path.startswith("/delete_from/"):
+                    if not self.permission("delete_from"): raise PermissionError("Permission denied for 'delete_from'.")
+                    table = valid_name(path.rstrip("/").split("/")[-1], "table name")
+                    tdir = tables_dir / table
+                    if not tdir.exists(): code = 404; raise FileNotFoundError(f"Table '{table}' does not exist.")
+                    with edit_table(db, table) as (_cols, rows, _data_file):
+                        deleted_count = len(rows)
+                        rows.clear()
+                    out["message"] = f"All {deleted_count} records deleted from table '{table}'."
+                    emit_webhook_event(db, "table.truncated", {"table": table, "deleted_records": deleted_count})
+                elif path.startswith("/delete_record/"):
+                    if not self.permission("delete_record"): raise PermissionError("Permission denied for 'delete_record'.")
+                    bits = [urllib.parse.unquote(x) for x in path.strip("/").split("/")]
+                    if len(bits) < 2: code = 400; raise ValueError("Use /delete_record/<table>/<record> or /delete_record/<table>/<column>/<value>")
+                    table = valid_name(bits[1], "table name")
+                    if len(bits) >= 4:
+                        column, target = bits[2], "/".join(bits[3:])
+                    elif len(bits) == 2 and query.get("column") is not None:
+                        column, target = str(query.get("column")), str(query.get("value", ""))
+                    else:
+                        column, target = "", "/".join(bits[2:])
+                    if column:
+                        with edit_table(db, table) as (cols, rows, _data_file):
+                            if column not in cols: raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
+                            index = cols.index(column)
+                            remaining = [row for row in rows if row[index] != target]
+                            removed_count = len(rows) - len(remaining)
+                            if not removed_count: code = 404; raise FileNotFoundError("Record not found.")
+                            rows[:] = remaining
+                    else:
+                        if not target: code = 400; raise ValueError("A record value or column/value filter is required.")
+                        removed_count = api_delete_record(db, table, target)
+                        if not removed_count:
+                            code = 404
+                            raise FileNotFoundError("Record not found.")
+                    out.update({"message": "Record deleted successfully.",
+                                "deleted_records": removed_count, "storage": "locked_atomic"})
+                    emit_webhook_event(db, "record.deleted", {"table": table, "deleted_records": removed_count})
+                else:
+                    command, command_args = _http_endpoint_command(path, params, body)
+                    command_args = [x.replace(str(DB_ROOT / "__ACTIVE_DATABASE__"), str(DB_ROOT / db)) for x in command_args]
+                    if command is None:
+                        code = 404
+                        raise FileNotFoundError(f"Endpoint '{path}' is not implemented.")
+                    permission_name = "insert_into" if command == "insert" else command
+                    if not self.permission(permission_name):
+                        raise PermissionError(f"Permission denied for '{permission_name}'.")
+                    if command == "system_process":
+                        process_result = api_system_process(db, command_args)
+                        out.update(process_result)
+                    elif command == "conn_secret" and command_args and command_args[0].lower() == "add":
+                        if method != "POST":
+                            code = 405
+                            raise PermissionError("Connection secret creation requires POST with a JSON 'secret' field.")
+                        secret_value = body.get("secret")
+                        if not isinstance(secret_value, str) or not secret_value:
+                            raise ValueError("Connection secret creation requires a non-empty JSON 'secret' field.")
+                        try:
+                            with contextlib.redirect_stdout(io.StringIO()) as captured:
+                                conn_secret_command(db, command_args, secret_value=secret_value)
+                        except Exception as exc:
+                            emit_webhook_event(db, "conn.secret_add_failed", {"action": "add", "source": "api", "error": str(exc)})
+                            raise
+                        output_text = re.sub(r"\x1b\[[0-9;]*m", "", captured.getvalue()).strip()
+                        emit_webhook_event(db, "conn.secret_added", {"action": "add", "source": "api"})
+                        out.update({"message": "Connection secret stored successfully.", "command": command,
+                                    "output": output_text})
+                    elif command == "addon_secret":
+                        if len(command_args) < 2:
+                            raise ValueError("Usage: addon_secret <name> <add|remove|list> [key]")
+                        addon_id, action = command_args[0], command_args[1].lower()
+                        secret_value = body.get("secret")
+                        if action in {"add", "remove"} and method != "POST":
+                            code = 405
+                            raise PermissionError("Addon secret changes require the POST method.")
+                        if action == "add" and (not isinstance(secret_value, str) or not secret_value):
+                            code = 400
+                            raise ValueError("Addon secret creation requires a non-empty JSON 'secret' field.")
+                        with contextlib.redirect_stdout(io.StringIO()) as captured:
+                            addon_secret_command(addon_id, action, command_args[2] if len(command_args) > 2 else None,
+                                                 secret_value=secret_value if action == "add" else None, database=db)
+                        output_text = re.sub(r"\x1b\[[0-9;]*m", "", captured.getvalue()).strip()
+                        out.update({"message": "Addon secret operation completed.", "command": command,
+                                    "output": output_text})
+                    else:
+                        with contextlib.redirect_stdout(io.StringIO()) as captured:
+                            command_rc = dispatch(db, command, shlex.join(command_args))
+                        output_text = re.sub(r"\x1b\[[0-9;]*m", "", captured.getvalue()).strip()
+                        if command_rc != 0:
+                            code = 400
+                            raise ValueError(output_text or f"Command '{command}' failed.")
+                        out.update({"message": f"Command '{command}' executed successfully.", "command": command,
+                                    "output": output_text})
+            except PermissionError as exc:
+                code = code if code != 200 else 403
+                out = {"status": "error", "database": db, "endpoint": path, "error": str(exc)}
+            except FileNotFoundError as exc:
+                code = code if code != 200 else 404; out = {"status": "error", "database": db, "endpoint": path, "error": str(exc)}
+            except FileExistsError as exc:
+                code = 409; out = {"status": "error", "database": db, "endpoint": path, "error": str(exc)}
+            except Exception as exc:
+                code = code if code != 200 else 400; out = {"status": "error", "database": db, "endpoint": path, "error": str(exc)}
+            if 200 <= code < 400:
+                emit_webhook_event(db, "api.request_succeeded", {"api_type": api_type, "endpoint": path, "method": method})
+            else:
+                emit_webhook_event(db, "api.request_failed", {"api_type": api_type, "endpoint": path, "method": method,
+                                                                "status_code": code, "error": out.get("error", "Request failed")})
+                direct_failure_events = (
+                    ("/dump_db", "database.dump_failed"),
+                    ("/show_tables", "table.query_failed"),
+                    ("/select_from/", "record.query_failed"), ("/select/", "record.query_failed"),
+                    ("/insert_into/", "record.insert_failed"), ("/insert/", "record.insert_failed"),
+                    ("/create_table/", "table.create_failed"), ("/drop_table/", "table.drop_failed"),
+                    ("/delete_from/", "table.truncate_failed"), ("/delete_record/", "record.delete_failed"),
+                    ("/system_process/kill", "system.process_kill_failed"), ("/system_process", "system.process_list_failed"),
+                )
+                failure_event = next((event for prefix, event in direct_failure_events
+                                      if path == prefix or path.startswith(prefix)), "")
+                if failure_event:
+                    emit_webhook_event(db, failure_event, {"endpoint": path, "method": method,
+                                                            "status_code": code, "error": out.get("error", "Request failed")})
+            self.send_json(code, out)
+
+    class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    server = ThreadedHTTPServer((address, port), Handler)
+    server.requests_by_ip = {}
+    server.rate_limit_lock = threading.Lock()
+    if proto == "https":
+        api_dir = cfg_file.parent
+        cert = api_dir / "server.crt"
+        key = api_dir / "server.key"
+        pem = api_dir / "server.pem"
+        if not cert.exists() or not key.exists():
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key),
+                            "-out", str(cert), "-days", "365", "-nodes", "-subj", "/CN=localhost"],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            pem.write_bytes(cert.read_bytes() + key.read_bytes())
+            os.chmod(key, 0o600); os.chmod(pem, 0o600)
+        import ssl
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print(f"[API] {db}/{api_type} listening at {proto}://{address}:{port}{base_path}/", flush=True)
+    server.serve_forever()
+
+
+def process_meta_path(pid_file: pathlib.Path) -> pathlib.Path:
+    return pid_file.with_name(pid_file.name + ".meta.json")
+
+
+def read_proc_stat(pid: int) -> dict[str, int] | None:
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        close = raw.rfind(")")
+        fields = raw[close + 2:].split()
+        return {"ppid": int(fields[1]), "pgid": int(fields[2]), "start_ticks": int(fields[19])}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        return [x.decode("utf-8", errors="replace") for x in raw.split(b"\0") if x]
+    except OSError:
+        return []
+
+
+def process_token_pids(token: str) -> list[int]:
+    """Find every live process carrying this service's unique token.
+
+    Unlike killing only the Bash PID, this also finds the embedded Python
+    interpreter and terminal shells even when a desktop terminal reparents
+    them into a different process group.
+    """
+    if not token:
+        return []
+    expected = f"DBM_PROCESS_TOKEN={token}".encode()
+    found: list[int] = []
+    try:
+        entries = list(pathlib.Path("/proc").iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            env = (entry / "environ").read_bytes().split(b"\0")
+            if expected in env:
+                found.append(int(entry.name))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def process_group_has_token(pgid: int, token: str) -> bool:
+    return any((info := read_proc_stat(pid)) and info["pgid"] == pgid
+               for pid in process_token_pids(token))
+
+
+def pid_value(pid_file: pathlib.Path) -> int | None:
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            raw = str(json.loads(raw).get("pid", ""))
+        return int(raw)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def write_managed_pid(pid_file: pathlib.Path, proc: subprocess.Popen, token: str, role: str) -> None:
+    info = read_proc_stat(proc.pid)
+    if not info:
+        raise RuntimeError(f"Could not read process identity for PID {proc.pid}.")
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(pid_file, f"{proc.pid}\n", 0o600)
+    meta = {
+        "pid": proc.pid,
+        "pgid": info["pgid"],
+        "start_ticks": info["start_ticks"],
+        "token": token,
+        "role": role,
+        "script": str(SHELL_SCRIPT),
+    }
+    meta_path = process_meta_path(pid_file)
+    atomic_write_text(meta_path, json.dumps(meta, indent=2) + "\n", 0o600)
+    os.chmod(pid_file, 0o600)
+    os.chmod(meta_path, 0o600)
+
+
+def remove_managed_pid(pid_file: pathlib.Path, token: str | None = None) -> None:
+    meta_path = process_meta_path(pid_file)
+    if token and meta_path.exists():
+        try:
+            if json.loads(meta_path.read_text(encoding="utf-8")).get("token") != token:
+                return
+        except Exception:
+            return
+    with contextlib.suppress(FileNotFoundError): pid_file.unlink()
+    with contextlib.suppress(FileNotFoundError): meta_path.unlink()
+
+
+def _is_embedded_manager_script(candidate: str) -> bool:
+    try:
+        path = pathlib.Path(candidate)
+        if not path.is_file() or path.suffix.lower() != ".sh":
+            return False
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        return "#__DBM_PYTHON_BEGIN__" in content and "--db-manager-internal" in content
+    except OSError:
+        return False
+
+
+def legacy_managed_command(pid: int, pid_file: pathlib.Path) -> bool:
+    """Identify this application's older PID-file formats without trusting PID alone."""
+    cmd = proc_cmdline(pid)
+    if not cmd:
+        return False
+    if pid_file.name == "api.pid":
+        api_type = pid_file.parent.name
+        db = pid_file.parents[2].name
+        # Previous unified editions ran `bash <manager.sh> --db-manager-internal --serve ...`.
+        embedded = any(_is_embedded_manager_script(item) for item in cmd)
+        if embedded and "--db-manager-internal" in cmd and "--serve" in cmd:
+            return db in cmd and api_type in cmd
+        # Earlier editions ran Python directly from the database's server.py.
+        legacy_server = str(pid_file.parent / "server.py")
+        return legacy_server in cmd and "server.py" in " ".join(cmd)
+    if pid_file.name.startswith("backup_") and pid_file.name.endswith(".pid"):
+        func = pid_file.name[len("backup_"):-len(".pid")]
+        embedded = any(_is_embedded_manager_script(item) for item in cmd)
+        if embedded and "--db-manager-internal" in cmd and "--worker" in cmd:
+            # Database-scoped worker PID files carry the database in their path.
+            if pid_file.parent.parent.name == "secrets" and pid_file.parent.parent.parent.name == "database":
+                db = pid_file.parent.parent.parent.name
+                return db in cmd and func in cmd
+            # Old global workers had no database-scoped folder; match function and script.
+            return func in cmd
+        # The initial manager launched the generated backup_server.py directly.
+        legacy_worker = str(pid_file.parent / "backup_server.py")
+        return legacy_worker in cmd and func in cmd
+    return False
+
+
+def process_alive(pid_file: pathlib.Path) -> bool:
+    if not pid_file.exists():
+        return False
+    pid = pid_value(pid_file)
+    if pid is None:
+        remove_managed_pid(pid_file)
+        return False
+    meta_path = process_meta_path(pid_file)
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            pgid = int(meta.get("pgid", pid))
+            token = str(meta.get("token", ""))
+            if token and process_token_pids(token):
+                return True
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        remove_managed_pid(pid_file)
+        return False
+    # Compatibility for PIDs created by previous versions: only treat a PID
+    # as ours when its command line identifies this exact embedded service.
+    return bool(read_proc_stat(pid) and legacy_managed_command(pid, pid_file))
+
+
+def process_tree(root_pid: int) -> list[int]:
+    """Return descendants of root_pid (children first) using /proc PPID data."""
+    ppid_map: dict[int, list[int]] = {}
+    try:
+        entries = pathlib.Path("/proc").iterdir()
+        for entry in entries:
+            if entry.name.isdigit():
+                info = read_proc_stat(int(entry.name))
+                if info:
+                    ppid_map.setdefault(info["ppid"], []).append(int(entry.name))
+    except OSError:
+        return [root_pid]
+    ordered: list[int] = []
+    stack = [(root_pid, False)]
+    seen: set[int] = set()
+    while stack:
+        pid, visited = stack.pop()
+        if visited:
+            ordered.append(pid)
+            continue
+        if pid in seen:
+            continue
+        seen.add(pid)
+        stack.append((pid, True))
+        for child in ppid_map.get(pid, []):
+            stack.append((child, False))
+    return ordered
+
+
+def stop_pid_file(pid_file: pathlib.Path) -> bool:
+    if not pid_file.exists() and not process_meta_path(pid_file).exists():
+        return False
+    pid = pid_value(pid_file)
+    meta_path = process_meta_path(pid_file)
+    stopped = False
+    meta = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    token = str(meta.get("token", ""))
+    pgid = int(meta.get("pgid", pid or -1)) if str(meta.get("pgid", pid or -1)).lstrip("-").isdigit() else -1
+
+    # Current managed daemons get a unique environment token and a dedicated
+    # process group. Killing the group always terminates the Bash wrapper, the
+    # embedded Python interpreter and any subprocesses it spawned.
+    managed_pids = process_token_pids(token) if token else []
+    if token and managed_pids:
+        # Signal each token-owned process, not merely the recorded Bash PID or
+        # its process group. This also handles GUI terminal clients that reparent
+        # their visible shell into another session/process group.
+        for managed_pid in managed_pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(managed_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and process_token_pids(token):
+            time.sleep(0.1)
+        for managed_pid in process_token_pids(token):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(managed_pid, signal.SIGKILL)
+        stopped = True
+    elif pid and read_proc_stat(pid) and legacy_managed_command(pid, pid_file):
+        info = read_proc_stat(pid) or {}
+        group = info.get("pgid", -1)
+        if group == pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGTERM)
+            time.sleep(0.25)
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGKILL)
+        else:
+            # Old workers could share the terminal's process group. Never kill
+            # that group; terminate only the identified service's process tree.
+            tree = process_tree(pid)
+            for child in tree:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGTERM)
+            time.sleep(0.25)
+            for child in tree:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGKILL)
+        stopped = True
+    else:
+        # Handle the narrow upgrade case where the old Bash parent died but its
+        # child Python server remains in the old dedicated process group.
+        remaining = process_token_pids(token) if token else []
+        if remaining:
+            for managed_pid in remaining:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGTERM)
+            time.sleep(0.25)
+            for managed_pid in process_token_pids(token):
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGKILL)
+            stopped = True
+
+    remove_managed_pid(pid_file)
+    return stopped or pid is not None
+
+
+def process_env(token: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["DB_MANAGER_SCRIPT"] = str(SHELL_SCRIPT)
+    env["DBM_PROCESS_TOKEN"] = token
+    return env
+
+
+def stop_backup_worker(db: str, func: str) -> bool:
+    d = dirs(db)
+    worker_stopped = stop_pid_file(d["secrets"] / f"backup_{func}.pid")
+    viewer_stopped = stop_pid_file(d["secrets"] / f"backup_{func}_viewer.pid")
+    return worker_stopped or viewer_stopped
+
+
+def parse_args(raw: str) -> list[str]:
+    # '&' is retained as a legacy separator; normal whitespace is also accepted.
+    raw = raw.replace("&", " ")
+    try: return shlex.split(raw)
+    except ValueError: return raw.split()
+
+
+def check_api_port_available(db: str, api_type: str, address: str, port: int) -> None:
+    if DB_ROOT.exists():
+        for base in DB_ROOT.iterdir():
+            if not base.is_dir(): continue
+            for kind in ("public", "secret"):
+                if base.name == db and kind == api_type: continue
+                cfg_path = base / "api" / kind / "api.cfg"
+                cfg = read_kv(cfg_path)
+                if cfg and cfg.get("Port", "8080") == str(port) and cfg.get("Address", "localhost") == address:
+                    raise ValueError(f"Address '{address}' and port {port} are already configured for database '{base.name}' API '{kind}'.")
+
+
+def prompt_value(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    value = input(f"{label}{suffix}: ").strip()
+    return value or default
+
+
+CDBM_FORMAT = "custom-db-manager-remote-auth"
+CDBM_FORMAT_VERSION = 1
+REMOTE_SCOPES = ["database.read", "database.write", "schema.write", "backup.manage", "data.import_export",
+                 "webhook.manage", "api.manage", "system.process.read"]
+REMOTE_COMMANDS = {
+    "describe", "dump_db", "show_tables", "show_columns", "search", "index", "rename_table",
+    "create_column", "drop_column", "rename_column", "update", "import", "export", "backup", "backups",
+    "backup_restore", "backup_delete", "backup_schedule", "backup_configs", "api_status", "api_start",
+    "webhook_list", "webhook_status", "webhook_start", "webhook_stop", "webhook_delete", "webhook_test",
+    "webhook_configs", "webhook_events", "create_table", "drop_table", "select_from", "insert_into",
+    "delete_from", "delete_record"
+}
+REMOTE_COMMAND_SCOPES = {
+    "describe": "database.read", "dump_db": "database.read", "show_tables": "database.read",
+    "show_columns": "database.read", "search": "database.read", "select_from": "database.read",
+    "index": "database.read", "create_table": "schema.write", "drop_table": "schema.write",
+    "rename_table": "schema.write", "create_column": "schema.write", "drop_column": "schema.write",
+    "rename_column": "schema.write", "insert_into": "database.write", "update": "database.write",
+    "delete_from": "database.write", "delete_record": "database.write", "backup": "backup.manage",
+    "backups": "backup.manage", "backup_restore": "backup.manage", "backup_delete": "backup.manage",
+    "backup_schedule": "backup.manage", "backup_configs": "backup.manage", "import": "data.import_export",
+    "export": "data.import_export", "api_status": "api.manage", "api_start": "api.manage",
+    "webhook_list": "webhook.manage", "webhook_status": "webhook.manage", "webhook_start": "webhook.manage",
+    "webhook_stop": "webhook.manage", "webhook_delete": "webhook.manage", "webhook_test": "webhook.manage",
+    "webhook_configs": "webhook.manage", "webhook_events": "webhook.manage"
+}
+
+
+def remote_command_scope(command: str, args: list[str]) -> str:
+    scope = REMOTE_COMMAND_SCOPES.get(command, "")
+    if command == "index" and len(args) > 1 and args[1].lower() != "status":
+        return "schema.write"
+    return scope
+
+
+def connection_paths(db: str) -> dict[str, pathlib.Path]:
+    d = ensure_db_layout(db)
+    return {"records": d["connections_cfg"], "secrets": d["connection_secrets"]}
+
+
+def connection_records(db: str) -> dict[str, dict[str, Any]]:
+    raw = _read_json_object(connection_paths(db)["records"])
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def write_connection_records(db: str, records: dict[str, dict[str, Any]]) -> None:
+    atomic_write_json(connection_paths(db)["records"], records, 0o600)
+
+
+def connection_secret_records(db: str) -> dict[str, str]:
+    raw = _read_json_object(connection_paths(db)["secrets"])
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _cdbm_core(document: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in document.items() if key not in {"checksum_sha256", "signature_hmac_sha512"}}
+
+
+def validate_cdbm_file(path: pathlib.Path) -> dict[str, Any]:
+    path = path.expanduser().resolve(strict=True)
+    if not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("The CDBM authorization file must be a regular file no larger than 64 KiB.")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read CDBM authorization file: {exc}") from exc
+    if not isinstance(document, dict) or document.get("format") != CDBM_FORMAT or document.get("format_version") != CDBM_FORMAT_VERSION:
+        raise ValueError("Unsupported CDBM authorization format or version.")
+    auth_key_text = str(document.get("auth_key", ""))
+    try:
+        auth_key = base64.b64decode(auth_key_text, validate=True)
+    except Exception as exc:
+        raise ValueError("The CDBM authentication key is not valid Base64.") from exc
+    if len(auth_key) < 64:
+        raise ValueError("The CDBM authentication key must contain at least 512 bits of entropy.")
+    canonical = json.dumps(_cdbm_core(document), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    checksum = hashlib.sha256(canonical).hexdigest()
+    signature = hmac.new(auth_key, canonical, hashlib.sha512).hexdigest()
+    if not hmac.compare_digest(checksum, str(document.get("checksum_sha256", ""))):
+        raise ValueError("CDBM integrity checksum validation failed.")
+    if not hmac.compare_digest(signature, str(document.get("signature_hmac_sha512", ""))):
+        raise ValueError("CDBM HMAC-SHA512 signature validation failed.")
+    target = document.get("target")
+    if not isinstance(target, dict) or not target.get("instance_id") or not target.get("database") or not target.get("base_url"):
+        raise ValueError("The CDBM file is missing target instance metadata.")
+    if not isinstance(document.get("scope"), list) or not document["scope"]:
+        raise ValueError("The CDBM file does not define an authorization scope.")
+    return document
+
+
+def _remote_url(value: str) -> str:
+    parsed = urllib.parse.urlsplit(value.strip())
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("External connection URLs must be absolute HTTPS URLs without embedded credentials, query strings, or fragments.")
+    if parsed.port and not (1 <= parsed.port <= 65535):
+        raise ValueError("External connection URL contains an invalid port.")
+    return value.strip().rstrip("/")
+
+
+def _remote_access_state_path(db: str, api_type: str) -> pathlib.Path:
+    return dirs(db)["secrets"] / f"remote_access_{api_type}.json"
+
+
+def _cdbm_export_path(db: str, api_type: str) -> pathlib.Path:
+    return dirs(db)["secrets"] / f"{db}-{api_type}-remote-access.cdbm"
+
+
+def ensure_remote_access_authorization(db: str, api_type: str, cfg: dict[str, str], rotate: bool = False) -> pathlib.Path | None:
+    enabled = str(cfg.get("RemoteAccess", "false")).lower() == "true"
+    state_path = _remote_access_state_path(db, api_type)
+    export_path = _cdbm_export_path(db, api_type)
+    if not enabled:
+        for path in (state_path, export_path):
+            with contextlib.suppress(FileNotFoundError): path.unlink()
+        return None
+    if cfg.get("Protocol", "http").lower() != "https":
+        raise ValueError("Automated remote access requires HTTPS with a certificate trusted by connecting clients.")
+    base_url = f"https://{cfg.get('Address', 'localhost')}:{cfg.get('Port', '8080')}{api_prefix(cfg)}"
+    existing_valid = False
+    if not rotate and state_path.exists() and export_path.exists():
+        try:
+            existing = validate_cdbm_file(export_path)
+            state = _read_json_object(state_path)
+            existing_key = base64.b64decode(existing["auth_key"], validate=True)
+            existing_valid = (
+                existing.get("target", {}).get("base_url", "").rstrip("/") == base_url.rstrip("/")
+                and existing.get("target", {}).get("instance_id") == state.get("instance_id")
+                and hmac.compare_digest(hashlib.sha256(existing_key).hexdigest(), str(state.get("auth_key_sha256", "")))
+                and not state.get("revoked", False)
+            )
+        except Exception:
+            existing_valid = False
+    if existing_valid:
+        return export_path
+    instance_id = uuid.uuid4().hex
+    auth_key = os.urandom(64)
+    document = {
+        "format": CDBM_FORMAT,
+        "format_version": CDBM_FORMAT_VERSION,
+        "issued_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "target": {"instance_id": instance_id, "database": db, "api_type": api_type, "base_url": base_url},
+        "scope": list(REMOTE_SCOPES),
+        "auth_key": base64.b64encode(auth_key).decode("ascii"),
+    }
+    canonical = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    document["checksum_sha256"] = hashlib.sha256(canonical).hexdigest()
+    document["signature_hmac_sha512"] = hmac.new(auth_key, canonical, hashlib.sha512).hexdigest()
+    atomic_write_json(export_path, document, 0o600)
+    atomic_write_json(state_path, {
+        "instance_id": instance_id,
+        "auth_key_sha256": hashlib.sha256(auth_key).hexdigest(),
+        "scope": list(REMOTE_SCOPES),
+        "issued_at": document["issued_at"],
+        "revoked": False,
+    }, 0o600)
+    return export_path
+
+
+def _no_redirect_opener():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    return urllib.request.build_opener(NoRedirect)
+
+
+def _load_connection_auth(connection: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    document = validate_cdbm_file(pathlib.Path(str(connection.get("auth_file", ""))))
+    auth_key = base64.b64decode(document["auth_key"], validate=True)
+    if document["target"]["instance_id"] != connection.get("instance_id"):
+        raise ValueError("The selected CDBM file belongs to a different target instance.")
+    return document, auth_key
+
+
+def _connection_request(connection: dict[str, Any], endpoint: str, body: dict[str, Any] | None = None):
+    document, auth_key = _load_connection_auth(connection)
+    base_url = _remote_url(str(connection.get("url", "")))
+    expected_base = str(document["target"].get("base_url", "")).rstrip("/")
+    if not expected_base:
+        raise ValueError("The CDBM file does not contain a target API base URL.")
+    trusted = urllib.parse.urlsplit(_remote_url(expected_base))
+    supplied = urllib.parse.urlsplit(base_url)
+    trusted_port = trusted.port or 443
+    supplied_port = supplied.port or 443
+    if (trusted.scheme, (trusted.hostname or "").lower(), trusted_port, trusted.path.rstrip("/")) != (
+            supplied.scheme, (supplied.hostname or "").lower(), supplied_port, supplied.path.rstrip("/")):
+        raise ValueError("The configured connection URL does not match the target API URL embedded in the CDBM authorization file.")
+    payload = json.dumps(body or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if body is not None else None
+    method = "POST" if payload is not None else "GET"
+    request = urllib.request.Request(base_url + endpoint, data=payload, method=method, headers={
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": f"CustomDB-Manager/{APP_VERSION}",
+        "X-CDBM-Authorization": base64.b64encode(auth_key).decode("ascii"),
+        "X-CDBM-Instance": str(document["target"]["instance_id"]),
+    })
+    timeout = max(1, min(30, int(connection.get("timeout", 10))))
+    started = time.monotonic()
+    try:
+        with _no_redirect_opener().open(request, timeout=timeout) as response:
+            raw = response.read(2_000_001)
+            if len(raw) > 2_000_000: raise RuntimeError("Remote response exceeded the 2 MiB limit.")
+            result = json.loads(raw.decode("utf-8"))
+            return int(response.status), result, int((time.monotonic() - started) * 1000)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(2_000_001)
+        try: result = json.loads(raw.decode("utf-8"))
+        except Exception: result = {"status": "error", "error": f"HTTP {exc.code}"}
+        return int(exc.code), result, int((time.monotonic() - started) * 1000)
+
+
+def _connection_handshake(connection: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    document, _auth_key = _load_connection_auth(connection)
+    code, result, latency = _connection_request(connection, "/_remote/handshake")
+    if code != 200 or result.get("status") != "success" or result.get("remote_access") is not True:
+        raise RuntimeError(str(result.get("error") or f"Remote handshake failed with HTTP {code}."))
+    if result.get("instance_id") != connection.get("instance_id"):
+        raise RuntimeError("Remote handshake instance identifier does not match the authorization file.")
+    if result.get("database") != document["target"].get("database") or result.get("api_type") != document["target"].get("api_type"):
+        raise RuntimeError("Remote handshake target metadata does not match the CDBM authorization file.")
+    if set(result.get("scope", [])) != set(document.get("scope", [])):
+        raise RuntimeError("Remote handshake permission scope does not match the CDBM authorization file.")
+    return result, latency
+
+
+def conn_list(db: str) -> None:
+    records = connection_records(db)
+    print(f"{CYAN}{BOLD}External Database Connections ({db}):{RESET}")
+    if not records: print("  (No external connections registered)")
+    for name, record in records.items():
+        print(f"  - {name}: {record.get('url', '')} | target={record.get('database', '')} | instance={str(record.get('instance_id', ''))[:12]}… | timeout={record.get('timeout', 10)}s")
+
+
+def _store_connection_cdbm(db: str, name: str, source: pathlib.Path) -> pathlib.Path:
+    source = source.expanduser().resolve(strict=True)
+    validate_cdbm_file(source)
+    target_dir = dirs(db)["secrets"].resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    name_token = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    content = source.read_bytes()
+    fingerprint = hashlib.sha256(content).hexdigest()[:12]
+    stored_path = target_dir / f"connection-{name_token}-{fingerprint}.cdbm"
+    if source != stored_path.resolve(strict=False):
+        atomic_write_bytes(stored_path, content, 0o600)
+    return stored_path.resolve()
+
+
+def _remove_managed_connection_cdbm(db: str, name: str, value: str) -> None:
+    if not value:
+        return
+    candidate = pathlib.Path(value)
+    try:
+        candidate.resolve().relative_to(dirs(db)["secrets"].resolve())
+    except (ValueError, OSError):
+        return
+    name_token = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    if candidate.name.startswith(f"connection-{name_token}-") and candidate.suffix == ".cdbm":
+        with contextlib.suppress(FileNotFoundError):
+            candidate.unlink()
+
+
+def _connection_configure(db: str, name: str, url: str, auth_path: str, previous: dict[str, Any] | None = None) -> None:
+    valid_name(name, "connection name")
+    url = _remote_url(url)
+    source = pathlib.Path(auth_path).expanduser().resolve(strict=True)
+    document = validate_cdbm_file(source)
+    previous_auth = str((previous or {}).get("auth_file", ""))
+    source = _store_connection_cdbm(db, name, source)
+    copied_path = source if str(source) != previous_auth else None
+    document = validate_cdbm_file(source)
+    record = {
+        "url": url,
+        "auth_file": str(source),
+        "instance_id": str(document["target"]["instance_id"]),
+        "database": str(document["target"]["database"]),
+        "api_type": str(document["target"].get("api_type", "secret")),
+        "timeout": int((previous or {}).get("timeout", 10)),
+        "created_at": (previous or {}).get("created_at", dt.datetime.now(dt.timezone.utc).isoformat()),
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    try:
+        _connection_handshake(record)
+    except Exception:
+        if copied_path is not None:
+            with contextlib.suppress(FileNotFoundError): copied_path.unlink()
+        raise
+    records = connection_records(db)
+    records[name] = record
+    write_connection_records(db, records)
+    if previous_auth and previous_auth != str(source):
+        _remove_managed_connection_cdbm(db, name, previous_auth)
+    cprint(f"External connection '{name}' registered and authenticated successfully.")
+    print(f"{CYAN}Created connection parameters:{RESET}")
+    for key in ("url", "database", "api_type", "instance_id", "auth_file", "timeout", "created_at", "updated_at"):
+        print(f"  - {key}: {record.get(key, '')}")
+
+
+def conn_setup(db: str, args: list[str]) -> None:
+    if args:
+        if len(args) != 3: raise ValueError("Usage: conn_setup <name> <https-api-url> <authorization.cdbm>")
+        _connection_configure(db, args[0], args[1], args[2]); return
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      EXTERNAL CONNECTION SETUP FOR: {db}      {RESET}\n")
+    name = prompt_value("Connection name")
+    url = prompt_value("Target API base URL (HTTPS)")
+    auth_path = prompt_value("Path to target .cdbm authorization file")
+    _connection_configure(db, name, url, auth_path)
+
+
+def conn_edit(db: str, args: list[str]) -> None:
+    if len(args) not in (1, 3): raise ValueError("Usage: conn_edit <name> [https-api-url authorization.cdbm]")
+    records = connection_records(db)
+    name = args[0]
+    if name not in records: raise FileNotFoundError(f"External connection '{name}' does not exist.")
+    current = records[name]
+    if len(args) == 3:
+        _connection_configure(db, name, args[1], args[2], current)
+        cprint(f"External connection '{name}' updated successfully.")
+        return
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      EDIT EXTERNAL CONNECTION: {name}      {RESET}\n")
+    url = prompt_value("Target API base URL (HTTPS)", str(current.get("url", "")))
+    auth_path = prompt_value("Path to target .cdbm authorization file", str(current.get("auth_file", "")))
+    _connection_configure(db, name, url, auth_path, current)
+    cprint(f"External connection '{name}' updated successfully.")
+
+
+def conn_configs(db: str, args: list[str]) -> None:
+    if not args: raise ValueError("Usage: conn_configs <name> [key] [value]")
+    records = connection_records(db)
+    name = args[0]
+    if name not in records: raise FileNotFoundError(f"External connection '{name}' does not exist.")
+    record = records[name]
+    if len(args) == 1:
+        print(f"{CYAN}{BOLD}External Connection Configuration ({name}):{RESET}")
+        for key, value in record.items():
+            shown = "[protected CDBM file]" if key == "auth_file" else value
+            print(f"  - {key}: {shown}")
+        return
+    if len(args) == 2:
+        key = args[1]
+        if key not in record: raise ValueError("Supported connection keys: url, timeout, auth_file.")
+        value = "[protected CDBM file]" if key == "auth_file" else record[key]
+        print(f"{key}={value}")
+        return
+    if len(args) != 3: raise ValueError("Usage: conn_configs <name> [key] [value]")
+    key, value = args[1], args[2]
+    if key == "url": record[key] = _remote_url(value)
+    elif key == "timeout":
+        if not value.isdigit() or not 1 <= int(value) <= 30: raise ValueError("timeout must be between 1 and 30 seconds.")
+        record[key] = int(value)
+    elif key == "auth_file":
+        old_auth = str(record.get("auth_file", ""))
+        source = pathlib.Path(value).expanduser().resolve(strict=True)
+        document = validate_cdbm_file(source)
+        stored = _store_connection_cdbm(db, name, source)
+        record["auth_file"] = str(stored)
+        record["instance_id"] = str(document["target"]["instance_id"])
+        record["database"] = str(document["target"]["database"])
+        record["api_type"] = str(document["target"].get("api_type", "secret"))
+    else: raise ValueError("Supported connection keys: url, timeout, auth_file.")
+    record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        _connection_handshake(record)
+    except Exception:
+        if key == "auth_file" and str(record.get("auth_file", "")) != old_auth:
+            _remove_managed_connection_cdbm(db, name, str(record.get("auth_file", "")))
+        raise
+    records[name] = record
+    write_connection_records(db, records)
+    if key == "auth_file" and old_auth != str(record.get("auth_file", "")):
+        _remove_managed_connection_cdbm(db, name, old_auth)
+    cprint(f"Connection '{name}' setting '{key}' updated and verified.")
+
+
+def conn_status(db: str, args: list[str], test_only: bool = False) -> None:
+    if len(args) != 1: raise ValueError(f"Usage: {'conn_test' if test_only else 'conn_status'} <name>")
+    name = args[0]
+    record = connection_records(db).get(name)
+    if record is None: raise FileNotFoundError(f"External connection '{name}' does not exist.")
+    result, latency = _connection_handshake(record)
+    if test_only:
+        cprint(f"Connection '{name}' test succeeded. HTTPS authorization and remote-access handshake are valid.")
+    else:
+        print(f"{CYAN}{BOLD}External Connection Status: {name}{RESET}")
+        print(f"  - Status: {GREEN}Online{RESET}")
+        print(f"  - Target database: {result.get('database', record.get('database', ''))}")
+        print(f"  - API type: {result.get('api_type', record.get('api_type', ''))}")
+        print(f"  - Latency: {latency} ms")
+        print(f"  - Remote access: enabled")
+
+
+def conn_delete(db: str, args: list[str]) -> None:
+    if len(args) != 1: raise ValueError("Usage: conn_delete <name>")
+    name = args[0]
+    records = connection_records(db)
+    if name not in records: raise FileNotFoundError(f"External connection '{name}' does not exist.")
+    auth_file = str(records[name].get("auth_file", ""))
+    del records[name]
+    write_connection_records(db, records)
+    _remove_managed_connection_cdbm(db, name, auth_file)
+    cprint(f"External connection '{name}' removed successfully.")
+
+
+def conn_secret_command(db: str, args: list[str], secret_value: str | None = None) -> None:
+    records = connection_secret_records(db)
+    if not args or args[0] == "list":
+        print(f"{CYAN}{BOLD}External Connection Secrets ({db}):{RESET}")
+        if not records: print("  (No connection secrets registered)")
+        for name, value in records.items():
+            fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            print(f"  - {name}: [hidden] (sha256:{fingerprint})")
+        return
+    action = args[0].lower()
+    if action == "add":
+        if len(args) > 2: raise ValueError("Usage: conn_secret add [secret_id]")
+        name = args[1] if len(args) == 2 else f"conn_secret_{len(records) + 1}"
+        valid_name(name, "connection secret identifier")
+        if name in records: raise FileExistsError(f"Connection secret '{name}' already exists.")
+        value = (secret_value if secret_value is not None else getpass.getpass("Enter external connection secret: ")).strip()
+        if len(value) < 16 or any(ch in value for ch in "\r\n\x00"):
+            raise ValueError("Connection secrets must contain at least 16 characters and no control line breaks.")
+        records[name] = value
+        atomic_write_json(connection_paths(db)["secrets"], records, 0o600)
+        cprint(f"External connection secret '{name}' stored securely.")
+        return
+    if action == "remove":
+        if len(args) != 2: raise ValueError("Usage: conn_secret remove <secret_id>")
+        if args[1] not in records: raise FileNotFoundError(f"Connection secret '{args[1]}' does not exist.")
+        del records[args[1]]
+        atomic_write_json(connection_paths(db)["secrets"], records, 0o600)
+        cprint(f"External connection secret '{args[1]}' removed.")
+        return
+    raise ValueError("Usage: conn_secret <add|remove|list> [secret_id]")
+
+
+def remote_cli_exec(db: str, request_json: str) -> int:
+    request = json.loads(request_json)
+    if not isinstance(request, dict): raise ValueError("Remote command request must be a JSON object.")
+    command = str(request.get("command", ""))
+    args = request.get("args", [])
+    if command not in REMOTE_COMMANDS or not isinstance(args, list) or any(not isinstance(x, str) for x in args):
+        raise PermissionError("The requested remote command is not in the CDBM command allow-list.")
+    required_scope = remote_command_scope(command, args)
+    if not required_scope or required_scope not in REMOTE_SCOPES:
+        raise PermissionError(f"The requested remote command '{command}' is outside the CDBM permission scope.")
+    if any(item.startswith("--conn=") for item in args):
+        raise ValueError("Nested remote connection routing is not allowed.")
+    if command in {"backup_restore", "backup_delete"} and "--force" not in args:
+        raise PermissionError(f"Remote '{command}' requires the explicit --force flag.")
+    if command == "export" and not args:
+        raise PermissionError("Remote export requires an explicit destination path.")
+    if command == "import" and not args:
+        raise PermissionError("Remote import requires an explicit source path.")
+    return dispatch(db, command, shlex.join(args))
+
+
+def connection_execute(db: str, name: str, command: str, args: list[str]) -> int:
+    record = connection_records(db).get(name)
+    if record is None: raise FileNotFoundError(f"External connection '{name}' is not registered in database '{db}'.")
+    if command not in REMOTE_COMMANDS:
+        raise PermissionError(f"Command '{command}' is not supported for remote execution.")
+    emit_webhook_event(db, "conn.remote_command_started", {"connection": name, "command": command})
+    try:
+        _connection_handshake(record)
+        code, result, latency = _connection_request(record, "/_remote/execute", {"command": command, "args": args})
+        if code != 200 or result.get("status") != "success":
+            raise RuntimeError(str(result.get("error") or f"Remote command failed with HTTP {code}."))
+        output = str(result.get("output", ""))
+        if output: print(output)
+        cprint(f"[REMOTE] '{command}' executed on '{name}' ({latency} ms).", CYAN)
+        emit_webhook_event(db, "conn.remote_command_succeeded", {"connection": name, "command": command, "latency_ms": latency})
+        return int(result.get("return_code", 0))
+    except Exception as exc:
+        emit_webhook_event(db, "conn.remote_command_failed", {"connection": name, "command": command, "error": str(exc)})
+        raise
+
+
+def api_setup(db: str, api_type: str) -> None:
+    ensure_db_layout(db)
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      API SETUP ({api_type.upper()}) FOR: {db}      {RESET}\n")
+    name = prompt_value("Enter API Name", "api")
+    if not name.strip(): raise ValueError("API name is required.")
+    protocol = prompt_value("Enter Protocol (http or https)", "http").lower()
+    if protocol not in ("http", "https"): raise ValueError("Protocol must be http or https.")
+    address = prompt_value("Enter API Address", "localhost")
+    port_text = prompt_value("Enter API Port", "8080")
+    if not port_text.isdigit() or not (1 <= int(port_text) <= 65535): raise ValueError("Port must be between 1 and 65535.")
+    port = int(port_text)
+    check_api_port_available(db, api_type, address, port)
+    debug = prompt_value("Enter API Debug (true or false)", "true").lower()
+    if debug not in ("true", "false"): raise ValueError("API Debug must be true or false.")
+    allow_query_key = prompt_value("Allow query-string key authentication (true or false)", "false").lower()
+    if allow_query_key not in ("true", "false"): raise ValueError("Allow query key must be true or false.")
+    read_only = "false"
+    if api_type == "public":
+        read_only = prompt_value("Public API read-only mode (true or false)", "false").lower()
+        if read_only not in ("true", "false"): raise ValueError("Read-only mode must be true or false.")
+    remote_access = prompt_value("Allow automated remote database access (true or false)", "false").lower()
+    if remote_access not in ("true", "false"): raise ValueError("Remote access must be true or false.")
+    if remote_access == "true" and protocol != "https":
+        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
+    show_keys(db)
+    key1 = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
+    key2 = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
+    if not key1 or not key2: raise ValueError("Both secret keys are required.")
+    if any(ch in key1 + key2 for ch in "\n=/\r"): raise ValueError("API keys cannot contain '/', '=' or line breaks.")
+    if hmac.compare_digest(key1, key2): raise ValueError("The two API keys must be different.")
+    register_key(db, key1); register_key(db, key2)
+    cfg_path = api_cfg_path(db, api_type)
+    was_running = process_alive(cfg_path.parent / "api.pid")
+    if was_running: stop_pid_file(cfg_path.parent / "api.pid")
+    cfg = {"Name": name, "Protocol": protocol, "Address": address, "Port": str(port),
+           "ApiDebug": debug, "AllowQueryKey": allow_query_key, "ReadOnly": read_only,
+           "RemoteAccess": remote_access, "SecretKey1": key1, "SecretKey2": key2}
+    write_kv(cfg_path, cfg, 0o600)
+    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=True)
+    if was_running: api_start(db, api_type)
+    cprint(f"API ({api_type}) setup completed successfully with two secret keys.")
+    if auth_file:
+        cprint("==================================================", CYAN)
+        cprint("REMOTE ACCESS AUTHORIZATION GENERATED", CYAN)
+        cprint(f"CDBM file: {auth_file}", CYAN)
+        cprint("Transfer this file to the source database secrets/ directory and run conn_setup.", YELLOW)
+        cprint("==================================================", CYAN)
+    cprint(f"Base path: {protocol}://{address}:{port}{api_prefix(cfg)}/", CYAN)
+
+
+def api_edit(db: str, api_type: str) -> None:
+    show_cli_banner()
+    path = api_cfg_path(db, api_type)
+    cfg = read_kv(path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    cfg["Name"] = prompt_value("Enter new Name", cfg.get("Name", "api"))
+    cfg["Protocol"] = prompt_value("Enter new Protocol", cfg.get("Protocol", "http")).lower()
+    if cfg["Protocol"] not in ("http", "https"): raise ValueError("Protocol must be http or https.")
+    cfg["Address"] = prompt_value("Enter new Address", cfg.get("Address", "localhost"))
+    port = prompt_value("Enter new Port", cfg.get("Port", "8080"))
+    if not port.isdigit() or not (1 <= int(port) <= 65535): raise ValueError("Invalid port.")
+    check_api_port_available(db, api_type, cfg["Address"], int(port))
+    cfg["Port"] = port
+    cfg["ApiDebug"] = prompt_value("Enter new API Debug", cfg.get("ApiDebug", "true")).lower()
+    if cfg["ApiDebug"] not in ("true", "false"): raise ValueError("API Debug must be true or false.")
+    cfg["AllowQueryKey"] = prompt_value("Allow query-string key authentication", cfg.get("AllowQueryKey", "false")).lower()
+    if cfg["AllowQueryKey"] not in ("true", "false"): raise ValueError("AllowQueryKey must be true or false.")
+    if api_type == "public":
+        cfg["ReadOnly"] = prompt_value("Public API read-only mode", cfg.get("ReadOnly", "false")).lower()
+        if cfg["ReadOnly"] not in ("true", "false"): raise ValueError("ReadOnly must be true or false.")
+    cfg["RemoteAccess"] = prompt_value("Allow automated remote database access", cfg.get("RemoteAccess", "false")).lower()
+    if cfg["RemoteAccess"] not in ("true", "false"): raise ValueError("RemoteAccess must be true or false.")
+    if cfg["RemoteAccess"] == "true" and cfg["Protocol"] != "https":
+        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
+    show_keys(db)
+    cfg["SecretKey1"] = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
+    cfg["SecretKey2"] = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
+    if not cfg["SecretKey1"] or not cfg["SecretKey2"] or hmac.compare_digest(cfg["SecretKey1"], cfg["SecretKey2"]):
+        raise ValueError("Two different, non-empty secret keys are required.")
+    if any(ch in cfg["SecretKey1"] + cfg["SecretKey2"] for ch in "\n=/\r"):
+        raise ValueError("API keys cannot contain '/', '=' or line breaks.")
+    register_key(db, cfg["SecretKey1"]); register_key(db, cfg["SecretKey2"])
+    was_running = process_alive(path.parent / "api.pid")
+    if was_running: stop_pid_file(path.parent / "api.pid")
+    write_kv(path, cfg, 0o600)
+    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=False)
+    if was_running: api_start(db, api_type)
+    cprint("API configuration updated successfully.")
+    if auth_file:
+        cprint(f"CDBM authorization file: {auth_file}", CYAN)
+    elif cfg.get("RemoteAccess", "false").lower() != "true":
+        cprint("Automated remote access is disabled and any previous CDBM authorization has been revoked.", YELLOW)
+
+
+def api_start(db: str, api_type: str) -> None:
+    d = ensure_db_layout(db)
+    cfg_path = api_cfg_path(db, api_type)
+    cfg = read_kv(cfg_path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured. Run api_setup {api_type} first.")
+    api_pair(db, api_type)
+    api_dir = cfg_path.parent
+    pid_file = api_dir / "api.pid"
+    if process_alive(pid_file): raise ValueError(f"API ({api_type}) is already running (PID {pid_value(pid_file)}).")
+    address = cfg.get("Address", "localhost")
+    port = int(cfg.get("Port", "8080"))
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try: s.bind((address, port))
+        except OSError as exc: raise ValueError(f"Address '{address}' and port {port} are unavailable: {exc}")
+    log = (api_dir / "server.log").open("ab")
+    token = uuid.uuid4().hex
+    proc = subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--serve", db, api_type],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True, cwd=pathlib.Path.cwd(), env=process_env(token), close_fds=True)
+    time.sleep(0.35)
+    if proc.poll() is not None:
+        log.close()
+        raise RuntimeError(f"API failed to start. Check {api_dir / 'server.log'}.")
+    write_managed_pid(pid_file, proc, token, f"api:{db}:{api_type}")
+    log.close()
+    cprint(f"API ({api_type}) server started successfully on port {port} (PID: {proc.pid})!")
+    cprint(f"URL: {cfg.get('Protocol', 'http')}://{address}:{port}{api_prefix(cfg)}/", CYAN)
+    cprint("Authentication: Authorization: Bearer <key1>/<key2>", CYAN)
+
+
+def api_status(db: str, api_type: str) -> None:
+    path = api_cfg_path(db, api_type)
+    cfg = read_kv(path)
+    pid = path.parent / "api.pid"
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    running = process_alive(pid)
+    print(f"{CYAN}{BOLD}=================================================={RESET}")
+    print(f"{CYAN}{BOLD}       API SERVER STATUS ({api_type.upper()})       {RESET}")
+    print(f"{CYAN}{BOLD}=================================================={RESET}")
+    for label, value in (("Name", cfg.get("Name", "")), ("Type", api_type.upper()),
+                         ("Status", "Running" if running else "Stopped"),
+                         ("PID", str(pid_value(pid)) if running else "-"),
+                         ("Protocol", cfg.get("Protocol", "http")), ("Address", cfg.get("Address", "localhost")),
+                         ("Port", cfg.get("Port", "8080")), ("Base Path", api_prefix(cfg)),
+                         ("Debug", cfg.get("ApiDebug", "true")),
+                         ("Allow Query Key", cfg.get("AllowQueryKey", "false")),
+                         ("Read Only", cfg.get("ReadOnly", "false")),
+                         ("Remote Access", cfg.get("RemoteAccess", "false"))):
+        print(f"  {BOLD}{label + ':':<15}{RESET} {GREEN if label == 'Status' and running else YELLOW}{value}{RESET}")
+    print(f"{CYAN}=================================================={RESET}")
+
+
+def api_request(db: str, args: list[str]) -> None:
+    insecure = "--insecure" in args
+    args = [item for item in args if item != "--insecure"]
+    if len(args) < 2: raise ValueError("Usage: api_request <public|secret> <endpoint> [--insecure]")
+    api_type = args[0]
+    cfg_path = api_cfg_path(db, api_type)
+    cfg = read_kv(cfg_path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    pid_file = cfg_path.parent / "api.pid"
+    if not process_alive(pid_file): raise ValueError(f"API ({api_type}) is not running.")
+    key1, key2 = api_pair(db, api_type)
+    endpoint = " ".join(args[1:]).strip().lstrip("/").replace(" ", "/")
+    protocol = cfg.get("Protocol", "http").lower()
+    address = cfg.get("Address", "localhost")
+    port = cfg.get("Port", "8080")
+    local_cert = cfg_path.parent / "server.crt"
+    request_host = address
+    if protocol == "https" and not insecure and address in {"127.0.0.1", "::1"} and local_cert.is_file():
+        request_host = "localhost"
+    base = f"{protocol}://{request_host}:{port}{api_prefix(cfg)}"
+    key_value = urllib.parse.quote(key1, safe="") + "/" + urllib.parse.quote(key2, safe="")
+    url = f"{base}/{endpoint}/" if endpoint else f"{base}/"
+    command = ["curl", "-sS", "--max-time", "10", "-H", f"Authorization: Bearer {key_value}"]
+    if protocol == "https":
+        if insecure:
+            command.append("--insecure")
+        elif request_host == "localhost" and local_cert.is_file():
+            command.extend(["--cacert", str(local_cert)])
+    command.append(url)
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "API request failed.")
+    print(result.stdout)
+
+
+def api_key_command(db: str, args: list[str]) -> None:
+    if not args or args[0] == "list":
+        show_keys(db); return
+    action = args[0].lower()
+    if action == "add":
+        if len(args) != 2: raise ValueError("Usage: api_key add <key>")
+        value = args[1]
+        if not value or any(ch in value for ch in "\n=/") or "\r" in value: raise ValueError("Invalid key value. Keys cannot contain '/', '=' or line breaks.")
+        records = key_records(db)
+        if any(value == v for _, v in records): raise ValueError("This secret key already exists.")
+        idx = 1
+        names = {k for k, _ in records}
+        while f"secret_key_{idx}" in names: idx += 1
+        records.append((f"secret_key_{idx}", value)); write_key_records(db, records)
+        cprint(f"Secret key added successfully as secret_key_{idx}.")
+    elif action == "remove":
+        if len(args) != 2: raise ValueError("Usage: api_key remove <key|secret_key_N>")
+        target = args[1]
+        records = key_records(db)
+        match = next(((k, v) for k, v in records if k == target or v == target), None)
+        if match:
+            for api_type in ("public", "secret"):
+                api_cfg = read_kv(api_cfg_path(db, api_type))
+                if match[1] in (api_cfg.get("SecretKey1"), api_cfg.get("SecretKey2")):
+                    raise ValueError(f"Key '{target}' is currently used by API '{api_type}'. Edit/delete that API configuration first.")
+        new = [(k, v) for k, v in records if k != target and v != target]
+        if len(new) == len(records): raise ValueError(f"Secret key '{target}' was not found.")
+        write_key_records(db, new); cprint(f"Secret key '{target}' removed successfully.")
+    else:
+        raise ValueError("Usage: api_key <add|remove|list> <key>")
+
+
+def backup_candidates(db: str) -> list[pathlib.Path]:
+    bdir = backup_directory(db, read_backup_config(db))
+    files = [p for p in bdir.iterdir() if p.is_file() and p.suffix in (".tar", ".gz", ".enc") and not p.name.endswith((".sha256", ".sig"))]
+    # .tar.gz has suffix .gz; .enc is encrypted.
+    return sorted(files, key=lambda p: p.stat().st_mtime)
+
+
+def archive_base(path: pathlib.Path) -> str:
+    n = path.name
+    for suffix in (".tar.gz.enc", ".tar.enc", ".tar.gz", ".tar"):
+        if n.endswith(suffix): return n[:-len(suffix)]
+    return path.stem
+
+
+def key_file(db: str, name: str) -> pathlib.Path:
+    return ensure_db_layout(db)["secrets"] / name
+
+
+def ensure_secret_file(path: pathlib.Path) -> bytes:
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(os.urandom(32)); os.chmod(path, 0o600)
+    return path.read_bytes()
+
+
+def apply_storage_permissions(db: str, cfg: dict[str, dict[str, str]]) -> None:
+    raw = cfg_value(cfg, "storage_permissions", "700")
+    if not re.fullmatch(r"0?[0-7]{3}", raw): raise ValueError("storage_permissions must be an octal mode such as 700 or 600.")
+    mode = int(raw, 8)
+    bdir = backup_directory(db, cfg)
+    # The directory must retain owner write/execute rights so the manager can
+    # create, enumerate and remove archives even when a restrictive file mode is chosen.
+    directory_mode = mode | 0o300
+    with contextlib.suppress(OSError): os.chmod(bdir, directory_mode)
+    for f in bdir.iterdir():
+        if f.is_file():
+            with contextlib.suppress(OSError): os.chmod(f, mode & 0o666)
+
+
+def run_cleanup(db: str, cfg: dict[str, dict[str, str]], write_log=None) -> int:
+    files = backup_candidates(db)
+    max_backups = int(cfg_value(cfg, "max_backups", "10"))
+    if max_backups < 1: max_backups = 1
+    keep_daily = cfg_value(cfg, "keep_daily", "false").lower() == "true"
+    keep_weekly = cfg_value(cfg, "keep_weekly", "false").lower() == "true"
+    protected: set[pathlib.Path] = set()
+    if keep_daily:
+        by_day: dict[str, pathlib.Path] = {}
+        for p in files:
+            day = dt.datetime.fromtimestamp(p.stat().st_mtime).date().isoformat()
+            if day not in by_day or p.stat().st_mtime > by_day[day].stat().st_mtime: by_day[day] = p
+        protected.update(by_day.values())
+    if keep_weekly:
+        by_week: dict[tuple[int, int], pathlib.Path] = {}
+        for p in files:
+            iso = dt.datetime.fromtimestamp(p.stat().st_mtime).isocalendar()
+            key = (iso.year, iso.week)
+            if key not in by_week or p.stat().st_mtime > by_week[key].stat().st_mtime: by_week[key] = p
+        protected.update(by_week.values())
+    keep = set(protected)
+    for p in reversed(files):
+        if len(keep) >= max(max_backups, len(protected)): break
+        keep.add(p)
+    removed = 0
+    for p in files:
+        if p not in keep:
+            for side in (p.with_name(p.name + ".sha256"), p.with_name(p.name + ".sig")):
+                with contextlib.suppress(FileNotFoundError): side.unlink()
+            with contextlib.suppress(OSError):
+                p.unlink()
+                removed += 1
+                emit_webhook_event(db, "backup.deleted", {"name": archive_base(p), "retention": True})
+    if write_log: write_log(f"[BCKUP_DEL] Retention cleanup completed; removed {removed} backup(s).")
+    return removed
+
+
+def create_backup(db: str, name: str | None = None, force: bool = False, automated: bool = False,
+                  logger=None) -> pathlib.Path:
+    d = ensure_db_layout(db)
+    cfg = read_backup_config(db)
+    prefix = cfg_value(cfg, "default_backup_name", "auto") or "auto"
+    if not name:
+        name = f"{prefix}-{dt.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
+    valid_backup_name(name)
+    compressed = cfg_value(cfg, "auto_compression", "true").lower() == "true"
+    encrypt = cfg_value(cfg, "encrypt_backups", "false").lower() == "true"
+    verify = cfg_value(cfg, "verify_integrity", "false").lower() == "true"
+    sign = cfg_value(cfg, "sign_manifest", "false").lower() == "true"
+    suffix = ".tar.gz" if compressed else ".tar"
+    if encrypt: suffix += ".enc"
+    backup_dir = backup_directory(db, cfg)
+    target = backup_dir / (name + suffix)
+    if target.exists() and not force: raise FileExistsError(f"Backup '{name}' already exists. Use --force to overwrite it.")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    tmp_tar = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".backup-", suffix=".tar.gz" if compressed else ".tar", dir=backup_dir)
+        os.close(fd); tmp_tar = pathlib.Path(tmp_name)
+        mode = "w:gz" if compressed else "w"
+        with tarfile.open(tmp_tar, mode) as tar:
+            def archive_filter(info):
+                rel = info.name
+                if rel == f"{db}/backups" or rel.startswith(f"{db}/backups/"):
+                    return None
+                if rel.endswith("/secrets/backup_encryption.key") or rel.endswith("/secrets/backup_manifest.key"):
+                    return None
+                if rel.endswith("/secrets/.secrets_master.key"):
+                    return None
+                if rel.endswith(".cdbm") or "/secrets/remote_access_" in rel:
+                    return None
+                if rel.endswith("/secrets/connections.json") or rel.endswith("/secrets/conn_secrets.json"):
+                    return None
+                if rel.endswith(".pid") or rel.endswith(".log"):
+                    return None
+                return info
+            tar.add(d["base"], arcname=db, filter=archive_filter)
+        if encrypt:
+            password_file = key_file(db, "backup_encryption.key")
+            ensure_secret_file(password_file)
+            enc_tmp = tmp_tar.with_suffix(tmp_tar.suffix + ".enc")
+            run = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-in", str(tmp_tar),
+                                  "-out", str(enc_tmp), "-pass", f"file:{password_file}"], capture_output=True, text=True)
+            if run.returncode: raise RuntimeError("Backup encryption failed: " + run.stderr.strip())
+            tmp_tar.unlink(); tmp_tar = enc_tmp
+        if target.exists(): target.unlink()
+        tmp_tar.replace(target); tmp_tar = None
+        os.chmod(target, int(cfg_value(cfg, "storage_permissions", "700"), 8))
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if verify:
+            target.with_name(target.name + ".sha256").write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+        if sign:
+            secret = ensure_secret_file(key_file(db, "backup_manifest.key"))
+            signature = hmac.new(secret, digest.encode(), hashlib.sha256).hexdigest()
+            target.with_name(target.name + ".sig").write_text(signature + "\n", encoding="ascii")
+        if cfg_value(cfg, "auto_cleanup", "false").lower() == "true":
+            run_cleanup(db, cfg, logger)
+        apply_storage_permissions(db, cfg)
+        if automated:
+            emit_webhook_event(db, "backup.created", {"name": name, "automated": True})
+        message = f"[BACKUP] Backup '{name}' created successfully ({target.name})."
+        if logger: logger(message)
+        else: cprint(message)
+        if cfg_value(cfg, "notify_on_completion", "false").lower() == "true":
+            subprocess.run(["notify-send", "Custom DB Manager", f"Backup {name} completed"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return target
+    finally:
+        if tmp_tar:
+            with contextlib.suppress(FileNotFoundError): tmp_tar.unlink()
+
+
+def find_backup(db: str, name: str) -> pathlib.Path:
+    valid_backup_name(name)
+    matches = [p for p in backup_candidates(db) if archive_base(p) == name]
+    if not matches: raise FileNotFoundError(f"Backup '{name}' does not exist in database '{db}'.")
+    return matches[-1]
+
+
+def verify_backup_file(db: str, path: pathlib.Path) -> None:
+    cfg = read_backup_config(db)
+    checksum = path.with_name(path.name + ".sha256")
+    signature = path.with_name(path.name + ".sig")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    checks_requested = (cfg_value(cfg, "verify_integrity", "false").lower() == "true" or checksum.exists()
+                        or cfg_value(cfg, "sign_manifest", "false").lower() == "true" or signature.exists())
+    try:
+        if cfg_value(cfg, "verify_integrity", "false").lower() == "true" or checksum.exists():
+            if not checksum.exists(): raise RuntimeError("Integrity verification is enabled, but the SHA-256 manifest is missing.")
+            expected = checksum.read_text(encoding="utf-8").split()[0]
+            if not hmac.compare_digest(digest, expected): raise RuntimeError("Backup integrity check failed (SHA-256 mismatch).")
+        if cfg_value(cfg, "sign_manifest", "false").lower() == "true" or signature.exists():
+            if not signature.exists(): raise RuntimeError("Backup signature is missing.")
+            secret = ensure_secret_file(key_file(db, "backup_manifest.key"))
+            expected_sig = hmac.new(secret, digest.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature.read_text().strip(), expected_sig): raise RuntimeError("Backup signature validation failed.")
+    except Exception as exc:
+        emit_webhook_event(db, "backup.integrity_failed", {"backup": path.name, "error": str(exc)})
+        raise
+    if checks_requested:
+        emit_webhook_event(db, "backup.integrity_verified", {"backup": path.name, "sha256": digest})
+
+
+def decrypt_backup(db: str, path: pathlib.Path, out_path: pathlib.Path) -> pathlib.Path:
+    if not path.name.endswith(".enc"):
+        shutil.copy2(path, out_path); return out_path
+    password_file = key_file(db, "backup_encryption.key")
+    if not password_file.exists(): raise RuntimeError("The database backup encryption key is missing; this archive cannot be decrypted.")
+    result = subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-in", str(path),
+                             "-out", str(out_path), "-pass", f"file:{password_file}"], capture_output=True, text=True)
+    if result.returncode: raise RuntimeError("Backup decryption failed: " + result.stderr.strip())
+    return out_path
+
+
+def safe_extract_db(archive: pathlib.Path, temp_dir: pathlib.Path, db: str) -> pathlib.Path:
+    with tarfile.open(archive, "r:*") as tar:
+        members = tar.getmembers()
+        for m in members:
+            p = pathlib.PurePosixPath(m.name)
+            if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] != db:
+                raise RuntimeError("Backup archive contains an unsafe or unexpected path.")
+        tar.extractall(temp_dir, members=members, filter="data")
+    restored = temp_dir / db
+    if not restored.is_dir() or not (restored / f"{db}.db").exists():
+        raise RuntimeError("Backup archive does not contain a valid database structure.")
+    return restored
+
+
+def running_api_types(db: str) -> list[str]:
+    result = []
+    for kind in ("public", "secret"):
+        if process_alive(db_dir(db) / "api" / kind / "api.pid"): result.append(kind)
+    return result
+
+
+def restore_backup(db: str, name: str, force: bool = False) -> None:
+    d = ensure_db_layout(db)
+    active_backup_cfg = read_backup_config(db)
+    active_backup_store = backup_directory(db, active_backup_cfg)
+    active_storage_path = cfg_value(active_backup_cfg, "backup_storage_path", "")
+    archive = find_backup(db, name)
+    if not force:
+        answer = input(f"Warning: Restore backup '{name}' and replace current database '{db}'? (yes/no): ").strip().lower()
+        if answer != "yes":
+            cprint("Action cancelled.", YELLOW); return
+    verify_backup_file(db, archive)
+    active_apis = running_api_types(db)
+    schedule_was_active = {}
+    schedule_values = {}
+    for line in d["schedule_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line:
+            fn, val = line.split("=", 1)
+            status, _, interval = val.partition(":")
+            schedule_values[fn.strip()] = (status.strip(), interval.strip())
+            schedule_was_active[fn.strip()] = process_alive(d["secrets"] / f"backup_{fn.strip()}.pid")
+    persistent_keys = {}
+    for secret_name in ("backup_encryption.key", "backup_manifest.key", ".secrets_master.key"):
+        secret_path = d["secrets"] / secret_name
+        if secret_path.exists(): persistent_keys[secret_name] = secret_path.read_bytes()
+    for kind in ("public", "secret"):
+        stop_pid_file(d["api"] / kind / "api.pid")
+    for kind in ("backup", "backup_delete"):
+        stop_backup_worker(db, kind)
+    preserve_local_backups = active_backup_store.resolve() == d["backups"].resolve()
+    with tempfile.TemporaryDirectory(prefix="customdb-restore-") as td:
+        temp = pathlib.Path(td)
+        decoded = temp / "restore.tar"
+        decrypt_backup(db, archive, decoded)
+        unpack = temp / "unpack"; unpack.mkdir()
+        restored = safe_extract_db(decoded, unpack, db)
+        preserved_backups = temp / "backups-preserved"
+        if preserve_local_backups and d["backups"].exists():
+            shutil.move(str(d["backups"]), str(preserved_backups))
+        old = temp / "previous-database"
+        if d["base"].exists(): shutil.move(str(d["base"]), str(old))
+        try:
+            shutil.move(str(restored), str(d["base"]))
+            if preserved_backups.exists(): shutil.move(str(preserved_backups), str(d["backups"]))
+            master_key_data = persistent_keys.get(".secrets_master.key")
+            if master_key_data is not None:
+                master_key_path = d["secrets"] / ".secrets_master.key"
+                master_key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                master_key_path.write_bytes(master_key_data)
+                os.chmod(master_key_path, 0o600)
+            ensure_db_layout(db)
+            # Keep the currently selected secondary-disk destination across restore.
+            restored_cfg = read_backup_config(db)
+            for section_values in restored_cfg.values():
+                if "backup_storage_path" in section_values:
+                    section_values["backup_storage_path"] = active_storage_path
+            if not any("backup_storage_path" in values for values in restored_cfg.values()):
+                restored_cfg.setdefault("General", {})["backup_storage_path"] = active_storage_path
+            write_backup_config(d["backup_cfg"], restored_cfg)
+            for secret_name, secret_data in persistent_keys.items():
+                secret_path = d["secrets"] / secret_name
+                secret_path.write_bytes(secret_data); os.chmod(secret_path, 0o600)
+        except Exception:
+            with contextlib.suppress(Exception):
+                if d["base"].exists(): shutil.rmtree(d["base"])
+                if old.exists(): shutil.move(str(old), str(d["base"]))
+                if preserved_backups.exists(): shutil.move(str(preserved_backups), str(d["backups"]))
+            raise
+    for kind in active_apis:
+        try: api_start(db, kind)
+        except Exception as exc: cprint(f"Warning: API ({kind}) was not restarted: {exc}", YELLOW)
+    restored_schedule = {}
+    for line in d["schedule_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line:
+            fn, val = line.split("=", 1); status, _, interval = val.partition(":")
+            restored_schedule[fn.strip()] = (status.strip(), interval.strip())
+    for func, was_active in schedule_was_active.items():
+        status, interval = restored_schedule.get(func, ("false", ""))
+        if was_active and status == "true" and interval:
+            with contextlib.suppress(Exception): start_worker(db, func, interval)
+    # Match the CLI's internal clear behavior: redraw its startup banner instead
+    # of invoking the operating-system clear utility and leaving a blank screen.
+    show_cli_banner()
+    cprint(f"All active API processes were stopped, database files were replaced, and backup '{name}' was restored successfully.")
+
+
+def delete_backup(db: str, name: str) -> None:
+    path = find_backup(db, name)
+    path.unlink()
+    for suffix in (".sha256", ".sig"):
+        with contextlib.suppress(FileNotFoundError): path.with_name(path.name + suffix).unlink()
+    cprint(f"Backup '{name}' deleted successfully.")
+
+
+def show_backups(db: str) -> None:
+    files = backup_candidates(db)
+    print(f"{CYAN}{BOLD}Available Backups for '{db}':{RESET}")
+    if not files:
+        print("  (No backups found)"); return
+    headers = ("BACKUP NAME", "SIZE", "DATE")
+    rows = []
+    for p in files:
+        size = p.stat().st_size
+        human = f"{size / (1024*1024):.2f} MB" if size >= 1024*1024 else f"{size / 1024:.1f} KB"
+        stamp = dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        rows.append((archive_base(p), human, stamp))
+    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(3)]
+    print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
+    print("│ " + " │ ".join(f"{headers[i]:<{widths[i]}}" for i in range(3)) + " │")
+    print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
+    for row in rows:
+        print("│ " + " │ ".join(f"{row[i]:<{widths[i]}}" for i in range(3)) + " │")
+    print("└" + "┴".join("─" * (w + 2) for w in widths) + "┘")
+
+
+def backup_configs(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    cfg = read_backup_config(db)
+    if not args:
+        print(f"{CYAN}{BOLD}Categorized Backup System Configurations ({db}):{RESET}")
+        for section, values in cfg.items():
+            print(f"\n  {YELLOW}[{section}]{RESET}")
+            for k, v in values.items(): print(f"    - {CYAN}{k}{RESET}: {GREEN}{v}{RESET}")
+        print("\nUse: backup_configs <key> [value]")
+        return
+    known_keys = {k for group in cfg.values() for k in group}
+    if len(args) == 1:
+        if args[0] not in known_keys: raise ValueError(f"Backup configuration key '{args[0]}' does not exist.")
+        cprint(f"{args[0]}={cfg_value(cfg, args[0])}", CYAN)
+        if args[0] == "backup_storage_path":
+            cprint("An empty value uses db_manage/database/<database>/backups; an external path stores files in <path>/<database>.", YELLOW)
+        return
+    if len(args) != 2: raise ValueError("Usage: backup_configs <cfg> [val]")
+    key, value = args
+    known = {k for group in cfg.values() for k in group}
+    if key not in known: raise ValueError(f"Backup configuration key '{key}' does not exist.")
+    old_backup_dir = None
+    if key == "backup_storage_path":
+        try:
+            old_backup_dir = backup_directory(db, cfg)
+        except Exception:
+            old_backup_dir = None
+        value = validate_backup_storage_path(value)
+    boolean_keys = {"auto_compression", "verify_integrity", "auto_cleanup", "keep_daily", "keep_weekly",
+                    "background_daemon", "notify_on_completion", "encrypt_backups", "sign_manifest"}
+    if key in boolean_keys: value = parse_bool(value)
+    elif key == "max_backups":
+        if not value.isdigit() or int(value) < 1: raise ValueError("max_backups must be an integer >= 1.")
+    elif key == "default_backup_name": valid_backup_name(value)
+    elif key == "default_interval": parse_interval(value)
+    elif key == "storage_permissions":
+        if not re.fullmatch(r"0?[0-7]{3}", value): raise ValueError("storage_permissions must be an octal mode such as 700 or 600.")
+    for group in cfg.values():
+        if key in group: group[key] = value
+    new_backup_dir = backup_directory(db, cfg)
+    moved_count = 0
+    if key == "backup_storage_path" and old_backup_dir is not None:
+        moved_count = migrate_backup_files(old_backup_dir, new_backup_dir)
+    write_backup_config(d["backup_cfg"], cfg)
+    apply_storage_permissions(db, cfg)
+    cprint(f"Backup configuration '{key}' updated successfully to '{value}'.")
+    if key == "backup_storage_path":
+        cprint(f"Backup destination: {new_backup_dir}", CYAN)
+        if moved_count: cprint(f"Copied {moved_count} existing backup file(s) to the new destination.")
+    if key == "encrypt_backups":
+        if value == "true": ensure_secret_file(key_file(db, "backup_encryption.key")); cprint("A private encryption key was created for this database.", YELLOW)
+    if key == "sign_manifest" and value == "true": ensure_secret_file(key_file(db, "backup_manifest.key"))
+
+
+def open_log_terminal(db: str, func: str, log_path: pathlib.Path) -> None:
+    title = f"Custom DB Manager - {db} - {func}"
+    quoted_log = shlex.quote(str(log_path))
+    quoted_db = shlex.quote(db)
+    shell_cmd = (
+        "printf '\\033[0;36m==================================================\\033[0m\\n'; "
+        "printf '\\033[1m        CUSTOM DB MANAGER CLI - Version 1.0.5   \\033[0m\\n'; "
+        "printf '\\033[0;36m==================================================\\033[0m\\n'; "
+        "printf \" Type 'help' for commands or 'exit' to quit.\\n\\n\"; "
+        "printf ' Backup monitor for database: %s\\n' " + quoted_db + "; "
+        "printf ' Closing this window also closes only the log viewer.\\n\\n'; "
+        "tail -n 20 -F " + quoted_log
+    )
+    viewer_pid = dirs(db)["secrets"] / f"backup_{func}_viewer.pid"
+    stop_pid_file(viewer_pid)
+    token = uuid.uuid4().hex
+    env = process_env(token)
+    candidates = []
+    if shutil.which("gnome-terminal"):
+        candidates.append(["gnome-terminal", "--wait", "--title", title, "--", "bash", "-lc", shell_cmd])
+    if shutil.which("konsole"):
+        candidates.append(["konsole", "--nofork", "--new-tab", "-p", f"tabtitle={title}", "-e", "bash", "-lc", shell_cmd])
+    if shutil.which("xterm"):
+        candidates.append(["xterm", "-T", title, "-e", "bash", "-lc", shell_cmd])
+    if shutil.which("x-terminal-emulator"):
+        candidates.append(["x-terminal-emulator", "-e", "bash", "-lc", shell_cmd])
+    for cmd in candidates:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True,
+                                    close_fds=True, env=env)
+            time.sleep(0.2)
+            if proc.poll() is None:
+                write_managed_pid(viewer_pid, proc, token, f"backup-viewer:{db}:{func}")
+                return
+        except Exception:
+            continue
+    cprint(f"No graphical terminal was found. Backup logs are being saved to: {log_path}", YELLOW)
+
+
+def start_worker(db: str, func: str, interval: str) -> None:
+    d = ensure_db_layout(db)
+    secs = parse_interval(interval)
+    pid_file = d["secrets"] / f"backup_{func}.pid"
+    if process_alive(pid_file):
+        cprint(f"Backup function '{func}' is already active (PID {pid_value(pid_file)}).", YELLOW)
+        return
+    log_path = d["secrets"] / f"backup_{func}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_handle = log_path.open("ab", buffering=0)
+    token = uuid.uuid4().hex
+    cmd = ["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--worker", db, func, str(secs)]
+    # Always use a dedicated session/process group. This makes termination
+    # deterministic even when background_daemon is false in older configs.
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=log_handle,
+                            start_new_session=True, cwd=pathlib.Path.cwd(), close_fds=True,
+                            env=process_env(token))
+    log_handle.close()
+    time.sleep(0.25)
+    if proc.poll() is not None:
+        raise RuntimeError(f"Backup worker failed to start. Check {log_path}.")
+    write_managed_pid(pid_file, proc, token, f"backup-worker:{db}:{func}")
+    cprint(f"Backup function '{func}' scheduled successfully with interval {interval} (PID: {proc.pid}).")
+    open_log_terminal(db, func, log_path)
+
+
+def backup_schedule(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    if not args:
+        print(f"{CYAN}{BOLD}Backup Schedule Functions ({db}):{RESET}")
+        for line in d["schedule_cfg"].read_text(encoding="utf-8").splitlines():
+            if not line.strip() or "=" not in line: continue
+            name, val = line.split("=", 1)
+            status, _, interval = val.partition(":")
+            pid = d["secrets"] / f"backup_{name}.pid"
+            proc = str(pid_value(pid)) if process_alive(pid) else "Stopped"
+            viewer = d["secrets"] / f"backup_{name}_viewer.pid"
+            viewer_status = "Open" if process_alive(viewer) else "Closed"
+            print(f"  - {CYAN}{name}{RESET} -> Status: {YELLOW}{status}{RESET}, Interval: {interval}, Process: {proc}, Log CLI: {viewer_status}")
+        return
+    if len(args) not in (2, 3): raise ValueError("Usage: backup_schedule <backup|backup_delete> <true|false> [interval]")
+    func, status = args[0], parse_bool(args[1])
+    if func not in ("backup", "backup_delete"): raise ValueError("Function must be 'backup' or 'backup_delete'.")
+    cfg = read_backup_config(db)
+    default = cfg_value(cfg, "default_interval", "1h") if func == "backup" else "1d"
+    interval = args[2] if len(args) == 3 else default
+    parse_interval(interval)
+    entries: dict[str, str] = {}
+    for line in d["schedule_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1); entries[k.strip()] = v.strip()
+    entries[func] = f"{status}:{interval}"
+    atomic_write_text(d["schedule_cfg"], "".join(f"{k}={v}\n" for k, v in entries.items()), 0o600)
+    pid_file = d["secrets"] / f"backup_{func}.pid"
+    if status == "true":
+        stop_backup_worker(db, func)
+        start_worker(db, func, interval)
+    else:
+        # Disable means stop both the hidden worker and its visible log CLI.
+        stop_backup_worker(db, func)
+        cprint(f"Backup function '{func}' disabled successfully; its worker and log CLI were closed.")
+
+
+def worker_log(message: str) -> None:
+    print(f"{GREEN}{message}{RESET}", flush=True)
+
+
+def worker_enabled(db: str, func: str) -> bool:
+    path = dirs(db)["secrets"] / "backup_schedule.cfg"
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" not in line: continue
+            name, value = line.split("=", 1)
+            if name.strip() == func:
+                status, _, _interval = value.partition(":")
+                return status.strip().lower() == "true"
+    except OSError:
+        return False
+    return False
+
+
+def worker_main(db: str, func: str, interval: int) -> None:
+    ensure_db_layout(db)
+    worker_pid_file = dirs(db)["secrets"] / f"backup_{func}.pid"
+    viewer_pid_file = dirs(db)["secrets"] / f"backup_{func}_viewer.pid"
+    stop_event = threading.Event()
+    previous_handlers = {}
+
+    def request_stop(_signum, _frame):
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(Exception):
+            previous_handlers[sig] = signal.signal(sig, request_stop)
+
+    prefix = "BACKUP" if func == "backup" else "BCKUP_DEL"
+    worker_log(f"[{prefix}] Worker started for database '{db}' (interval: {interval}s).")
+    try:
+        next_run = time.monotonic() + interval
+        while not stop_event.is_set():
+            if not worker_enabled(db, func):
+                worker_log(f"[{prefix}] Schedule changed to false; stopping worker and closing its log CLI.")
+                stop_pid_file(viewer_pid_file)
+                break
+            remaining = next_run - time.monotonic()
+            if remaining > 0:
+                stop_event.wait(min(1.0, remaining))
+                continue
+            try:
+                if func == "backup":
+                    stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                    prefix_name = cfg_value(read_backup_config(db), "default_backup_name", "auto") or "auto"
+                    create_backup(db, f"{prefix_name}-{stamp}", force=False, automated=True, logger=worker_log)
+                else:
+                    run_cleanup(db, read_backup_config(db), worker_log)
+            except Exception as exc:
+                worker_log(f"[{prefix}] ERROR: {exc}")
+                if func == "backup": emit_webhook_event(db, "backup.failed", {"error": str(exc), "automated": True})
+            next_run = time.monotonic() + interval
+    finally:
+        stop_pid_file(viewer_pid_file)
+        remove_managed_pid(worker_pid_file, os.environ.get("DBM_PROCESS_TOKEN"))
+        for sig, handler in previous_handlers.items():
+            with contextlib.suppress(Exception): signal.signal(sig, handler)
+
+
+def db_create(args: list[str], event_db: str | None = None) -> None:
+    if not args: raise ValueError("Usage: create_database <name>")
+    for name in args:
+        valid_name(name, "database name")
+        target = db_dir(name)
+        if target.exists():
+            cprint(f"Error: Database '{name}' already exists.", RED); continue
+        ensure_db_layout(name)
+        cprint(f"Database '{name}' created successfully.")
+        if event_db and event_db != "none" and db_dir(event_db).is_dir():
+            emit_webhook_event(event_db, "database.created", {"database": name})
+
+
+def db_drop(args: list[str], event_db: str | None = None) -> None:
+    if not args: raise ValueError("Usage: drop_database <name>")
+    for name in args:
+        target = db_dir(name)
+        if not target.exists(): cprint(f"Error: Database '{name}' does not exist.", RED); continue
+        for kind in ("public", "secret"):
+            stop_pid_file(target / "api" / kind / "api.pid")
+        for func in ("backup", "backup_delete"):
+            stop_backup_worker(name, func)
+        notified: set[str] = set()
+        for subscriber_db in (event_db, name):
+            if subscriber_db and subscriber_db != "none" and subscriber_db not in notified and db_dir(subscriber_db).is_dir():
+                emit_webhook_event(subscriber_db, "database.dropped", {"database": name}, wait=True)
+                notified.add(subscriber_db)
+        shutil.rmtree(target)
+        cprint(f"Database '{name}' dropped successfully.")
+
+
+def db_rename(args: list[str]) -> None:
+    if len(args) != 2: raise ValueError("Usage: rename_database <name> <newname>")
+    old, new = args
+    src, dst = db_dir(old), db_dir(new)
+    if not src.exists(): raise FileNotFoundError(f"Database '{old}' does not exist.")
+    if dst.exists(): raise FileExistsError(f"Database '{new}' already exists.")
+    active_apis = running_api_types(old)
+    active_workers = {}
+    schedule_values = {}
+    schedule_file = src / "secrets" / "backup_schedule.cfg"
+    if schedule_file.exists():
+        for line in schedule_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                fn, value = line.split("=", 1)
+                status, _, interval = value.partition(":")
+                schedule_values[fn.strip()] = (status.strip(), interval.strip())
+                active_workers[fn.strip()] = process_alive(src / "secrets" / f"backup_{fn.strip()}.pid")
+    for kind in ("public", "secret"): stop_pid_file(src / "api" / kind / "api.pid")
+    for func in ("backup", "backup_delete"): stop_backup_worker(old, func)
+    src.rename(dst)
+    meta = dst / f"{old}.db"
+    if meta.exists():
+        data = json.loads(meta.read_text(encoding="utf-8")); data["database"] = new
+        atomic_write_text(dst / f"{new}.db", json.dumps(data, indent=2) + "\n", 0o600)
+        meta.unlink()
+    emit_webhook_event(new, "database.renamed", {"old_name": old, "new_name": new})
+    cprint(f"Database '{old}' renamed to '{new}' successfully.")
+    for kind in active_apis:
+        try: api_start(new, kind)
+        except Exception as exc: cprint(f"Warning: API ({kind}) was not restarted: {exc}", YELLOW)
+    for func, was_active in active_workers.items():
+        status, interval = schedule_values.get(func, ("false", ""))
+        if was_active and status == "true" and interval:
+            with contextlib.suppress(Exception): start_worker(new, func, interval)
+
+
+def system_process(db: str | None) -> None:
+    found = False
+    if DB_ROOT.exists():
+        for base in sorted(p for p in DB_ROOT.iterdir() if p.is_dir()):
+            name = base.name
+            for kind in ("public", "secret"):
+                pf = base / "api" / kind / "api.pid"
+                if pf.exists():
+                    if process_alive(pf):
+                        found = True; print(f"  - API Server ({kind}): Database: {name} -> Running, PID: {pid_value(pf)}")
+                    else: remove_managed_pid(pf)
+            for func in ("backup", "backup_delete"):
+                pf = base / "secrets" / f"backup_{func}.pid"
+                if pf.exists():
+                    if process_alive(pf):
+                        found = True; print(f"  - Backup Process: Function: {func}, Database: {name} -> Running, PID: {pid_value(pf)}")
+                    else: remove_managed_pid(pf)
+                viewer = base / "secrets" / f"backup_{func}_viewer.pid"
+                if viewer.exists():
+                    if process_alive(viewer):
+                        found = True; print(f"  - Backup Log CLI: Function: {func}, Database: {name} -> Open, PID: {pid_value(viewer)}")
+                    else: remove_managed_pid(viewer)
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in sorted((path for path in ADDON_ROOT.iterdir() if path.is_dir() and not path.is_symlink()), key=lambda path: path.name.casefold()):
+            pid_file = addon_dir / "worker.pid"
+            if pid_file.exists():
+                if process_alive(pid_file):
+                    meta = {}
+                    with contextlib.suppress(Exception): meta = json.loads(process_meta_path(pid_file).read_text(encoding="utf-8"))
+                    token_state = "verified" if meta.get("token") and process_token_pids(str(meta["token"])) else "unverified"
+                    found = True; print(f"  - Addon Worker: {addon_dir.name} -> Running, PID: {pid_value(pid_file)}, DBM_PROCESS_TOKEN: {token_state}")
+                else: remove_managed_pid(pid_file)
+    if not found: print("  (No active managed processes found)")
+
+
+def system_terminate(force: bool) -> None:
+    if not force:
+        answer = input("Warning: terminate all managed processes and remove 'db_manage'. Proceed? (yes/no): ").strip().lower()
+        if answer != "yes": cprint("Action cancelled.", YELLOW); return
+    if DB_ROOT.exists():
+        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
+            for kind in ("public", "secret"): stop_pid_file(base / "api" / kind / "api.pid")
+            for func in ("backup", "backup_delete"): stop_backup_worker(base.name, func)
+        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
+            emit_webhook_event(base.name, "system.terminated", {"action": "system_terminate"}, wait=True)
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in [p for p in ADDON_ROOT.iterdir() if p.is_dir() and not p.is_symlink()]:
+            stop_pid_file(addon_dir / "worker.pid")
+    shutil.rmtree(ROOT, ignore_errors=True)
+    (ROOT / "database").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (ROOT / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
+    ADDON_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ROOT, 0o700); os.chmod(DB_ROOT, 0o700); os.chmod(ROOT / "runtime", 0o700); os.chmod(ADDON_ROOT, 0o700)
+    cprint("System terminated successfully. Managed processes were stopped and db_manage was restored.")
+    show_cli_banner()
+
+
+def table_show(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    if args:
+        for table in _csv_names(args):
+            cols, records, _ = read_table(db, table)
+            rows = [cols] + records
+            n = len(cols)
+            widths = [max(4, *(len(str(r[i])) for r in rows)) for i in range(n)]
+            def rowfmt(row: list[str]) -> str:
+                return "│ " + " │ ".join(str(row[i]).ljust(widths[i]) for i in range(n)) + " │"
+            print(f"{CYAN}{BOLD}Complete Table View: '{table}'{RESET}")
+            print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
+            print(rowfmt(cols))
+            print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
+            if records:
+                for idx, row in enumerate(records):
+                    print(rowfmt(row))
+                    if idx < len(records) - 1:
+                        print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
+            else:
+                print("│ " + "No records".ljust(sum(widths) + 3 * n - 1) + " │")
+            print("└" + "┴".join("─" * (w + 2) for w in widths) + "┘")
+    else:
+        tables = sorted(p.name for p in d["tables"].iterdir() if p.is_dir())
+        if not tables:
+            print("  (No tables found)")
+            return
+        print(f"{CYAN}{BOLD}Tables in '{db}':{RESET}")
+        for name in tables:
+            print(f"  - {name}")
+
+
+def parse_insert_mapping(cols: list[str], args: list[str]) -> dict[int, str]:
+    if not args:
+        raise ValueError("No values were provided for insert_into.")
+    rest = args[:]
+    mapping: dict[int, str] = {}
+    if len(rest) == 1 and "|" in rest[0]:
+        values = rest[0].split("|")
+        start = 1 if cols and cols[0] == "id" else 0
+        for i, value in enumerate(values):
+            if start + i < len(cols): mapping[start + i] = clean_cell_value(value)
+    elif rest[0] in cols:
+        if len(rest) % 2:
+            raise ValueError('Column/value pairs are incomplete. Quote values containing spaces, e.g. insert_into people name "John Doe".')
+        i = 0
+        while i < len(rest):
+            col, value = rest[i], rest[i + 1]
+            if col not in cols: raise ValueError(f"Column '{col}' does not exist.")
+            if col == "id": raise ValueError("The primary id column is generated automatically.")
+            mapping[cols.index(col)] = clean_cell_value(value)
+            i += 2
+    else:
+        start = 1 if cols and cols[0] == "id" else 0
+        for i, value in enumerate(rest):
+            if start + i < len(cols): mapping[start + i] = clean_cell_value(value)
+    if not mapping:
+        raise ValueError("No valid column values were provided.")
+    return mapping
+
+
+def table_insert(db: str, args: list[str]) -> None:
+    if len(args) < 2:
+        raise ValueError('Usage: insert_into <table> <column> "<value with spaces>" [<column> "<value>"]')
+    table = valid_name(args[0], "table name")
+    d = ensure_db_layout(db)
+    folder = d["tables"] / table
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, _, _ = _read_table_unlocked(folder)
+        mapping = parse_insert_mapping(cols, args[1:])
+        row = _append_mapping_unlocked(folder, cols, mapping)
+    values_desc = ", ".join(f"{cols[i]}='{row[i]}'" for i in mapping)
+    cprint(f"Table '{table}': appended record ID {row[0]} ({values_desc}).")
+
+def table_paths(db: str, table: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    d = ensure_db_layout(db)
+    table = valid_name(table, "table name")
+    folder = d["tables"] / table
+    return folder, folder / "columns", folder / "tables"
+
+
+def _storage_paths(folder: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    storage = folder / ".storage"
+    return storage, storage / "manifest.json", storage / "generations"
+
+
+def _read_columns_unlocked(folder: pathlib.Path) -> list[str]:
+    path = folder / "columns"
+    cols = [x.strip() for x in path.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()] if path.exists() else ["id"]
+    return cols or ["id"]
+
+
+def _legacy_rows_unlocked(folder: pathlib.Path, cols: list[str]) -> list[list[str]]:
+    legacy = folder / "tables"
+    rows: list[list[str]] = []
+    if not legacy.exists(): return rows
+    next_id = 1
+    for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip(): continue
+        # Legacy rows were whitespace-delimited. shlex preserves cells that
+        # were quoted by compatible writers (e.g. "New York") while retaining
+        # backwards compatibility with older simple, unquoted rows.
+        try:
+            values = shlex.split(line, comments=False, posix=True)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid legacy row in {legacy}: {exc}") from exc
+        values.extend([""] * max(0, len(cols) - len(values)))
+        row = values[:len(cols)]
+        if cols[0] == "id":
+            try:
+                rid = int(row[0])
+                if rid <= 0: raise ValueError
+            except (ValueError, TypeError):
+                row[0] = str(next_id)
+            next_id = max(next_id, int(row[0]) + 1)
+        rows.append(row)
+    return rows
+
+
+def _read_manifest_unlocked(folder: pathlib.Path) -> dict[str, Any] | None:
+    _, manifest_path, _ = _storage_paths(folder)
+    if not manifest_path.is_file(): return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if data.get("version") != STORAGE_VERSION or not isinstance(data.get("shards"), dict):
+            raise ValueError("Unsupported table storage manifest.")
+        return data
+    except Exception as exc:
+        raise RuntimeError(f"Table storage manifest is corrupt: {manifest_path}: {exc}") from exc
+
+
+def _load_shard_rows_unlocked(folder: pathlib.Path, manifest: dict[str, Any], cols: list[str]) -> list[list[str]]:
+    storage, _, generations = _storage_paths(folder)
+    generation_dir = generations / str(manifest["generation"])
+    rows_with_ids: list[tuple[int, list[str]]] = []
+    for _, filename in sorted(manifest["shards"].items(), key=lambda item: int(item[0])):
+        shard_path = generation_dir / filename
+        if not shard_path.is_file():
+            raise RuntimeError(f"Missing table shard: {shard_path}")
+        with shard_path.open("r", encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                if not line.strip(): continue
+                try:
+                    item = json.loads(line)
+                    row = [str(v) for v in item["values"]]
+                    rid = int(item["id"])
+                    if not row: row = [str(rid)]
+                    row.extend([""] * max(0, len(cols) - len(row)))
+                    row = row[:len(cols)]
+                    if cols[0] == "id": row[0] = str(rid)
+                    rows_with_ids.append((rid, row))
+                except Exception as exc:
+                    raise RuntimeError(f"Invalid JSONL record in {shard_path}:{line_no}: {exc}") from exc
+    rows_with_ids.sort(key=lambda pair: pair[0])
+    return [row for _, row in rows_with_ids]
+
+
+def _index_enabled_unlocked(folder: pathlib.Path) -> bool:
+    marker = folder / ".index_enabled"
+    if not marker.exists():
+        atomic_write_text(marker, "true\n", 0o600)
+        return True
+    return marker.read_text(encoding="utf-8", errors="replace").strip().lower() != "false"
+
+
+def _build_index(cols: list[str], rows: list[list[str]]) -> dict[str, dict[str, list[int]]]:
+    index: dict[str, dict[str, list[int]]] = {col: {} for col in cols}
+    for row in rows:
+        if not row: continue
+        try: rid = int(row[0])
+        except (ValueError, TypeError): continue
+        for i, col in enumerate(cols):
+            value = row[i] if i < len(row) else ""
+            index[col].setdefault(value, []).append(rid)
+    return index
+
+
+def _commit_rows_unlocked(folder: pathlib.Path, cols: list[str], rows: list[list[str]]) -> None:
+    """Write a complete new generation, then atomically publish its manifest.
+
+    Readers see either the previous generation or the complete new generation;
+    an interrupted write leaves only an ignored temporary generation behind.
+    """
+    storage, manifest_path, generations = _storage_paths(folder)
+    generations.mkdir(parents=True, exist_ok=True)
+    previous = _read_manifest_unlocked(folder)
+    generation = uuid.uuid4().hex
+    generation_dir = generations / generation
+    generation_dir.mkdir(mode=0o700)
+    try:
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        max_id = 0
+        seen_ids: set[int] = set()
+        for source_row in rows:
+            row = [clean_cell_value(v) for v in source_row[:len(cols)]]
+            row.extend([""] * max(0, len(cols) - len(row)))
+            try: rid = int(row[0])
+            except (ValueError, TypeError): raise ValueError("Every stored record must have a numeric primary ID.")
+            if rid < 1: raise ValueError("Primary record IDs must be positive.")
+            if rid in seen_ids: raise ValueError(f"Duplicate primary record ID detected: {rid}.")
+            seen_ids.add(rid)
+            max_id = max(max_id, rid)
+            block = (rid - 1) // SHARD_SIZE
+            grouped.setdefault(block, []).append({"id": rid, "values": row})
+        shard_map: dict[str, str] = {}
+        for block, items in sorted(grouped.items()):
+            filename = f"shard_{block:08d}.jsonl"
+            content = "".join(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n" for item in sorted(items, key=lambda x: x["id"]))
+            atomic_write_text(generation_dir / filename, content, 0o600)
+            shard_map[str(block)] = filename
+        index_name = None
+        if _index_enabled_unlocked(folder):
+            index_name = "index.json"
+            atomic_write_json(generation_dir / index_name, _build_index(cols, rows), 0o600)
+        manifest = {"version": STORAGE_VERSION, "generation": generation, "shards": shard_map,
+                    "columns": list(cols), "index": index_name, "record_count": len(rows),
+                    "max_id": max_id, "shard_size": SHARD_SIZE}
+        atomic_write_json(manifest_path, manifest, 0o600)
+        next_id_file = folder / ".next_id"
+        try: next_id = int(next_id_file.read_text().strip())
+        except (OSError, ValueError): next_id = max_id + 1
+        atomic_write_text(next_id_file, f"{max(next_id, max_id + 1)}\n", 0o600)
+        # The manifest is committed. Old generations are now safe to remove.
+        for old_dir in generations.iterdir():
+            if old_dir.is_dir() and old_dir.name != generation:
+                shutil.rmtree(old_dir, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(generation_dir, ignore_errors=True)
+        raise
+
+
+def _ensure_storage_unlocked(folder: pathlib.Path, cols: list[str]) -> dict[str, Any]:
+    manifest = _read_manifest_unlocked(folder)
+    if manifest is not None:
+        return manifest
+    storage, _, generations = _storage_paths(folder)
+    storage.mkdir(parents=True, exist_ok=True)
+    generations.mkdir(parents=True, exist_ok=True)
+    rows = _legacy_rows_unlocked(folder, cols)
+    _commit_rows_unlocked(folder, cols, rows)
+    manifest = _read_manifest_unlocked(folder)
+    if manifest is None: raise RuntimeError("Could not initialize table storage.")
+    return manifest
+
+
+def _read_table_unlocked(folder: pathlib.Path) -> tuple[list[str], list[list[str]], pathlib.Path]:
+    if not folder.is_dir(): raise FileNotFoundError(f"Table directory does not exist: {folder}")
+    manifest = _read_manifest_unlocked(folder)
+    if manifest is not None and isinstance(manifest.get("columns"), list) and manifest["columns"]:
+        cols = [str(c) for c in manifest["columns"]]
+    else:
+        cols = _read_columns_unlocked(folder)
+    manifest = _ensure_storage_unlocked(folder, cols)
+    # The manifest is authoritative, so an interrupted schema update cannot
+    # expose new columns with an old shard generation (or vice versa).
+    cols = [str(c) for c in manifest.get("columns", cols)]
+    rows = _load_shard_rows_unlocked(folder, manifest, cols)
+    return cols, rows, folder / "tables"
+
+
+def _append_mapping_unlocked(folder: pathlib.Path, cols: list[str], mapping: dict[int, str]) -> list[str]:
+    _, rows, _ = _read_table_unlocked(folder)
+    next_id_file = folder / ".next_id"
+    try: next_id = int(next_id_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError): next_id = max((int(r[0]) for r in rows if r and r[0].isdigit()), default=0) + 1
+    next_id = max(next_id, max((int(r[0]) for r in rows if r and r[0].isdigit()), default=0) + 1)
+    row = [""] * len(cols)
+    if cols and cols[0] == "id": row[0] = str(next_id)
+    for idx, value in mapping.items():
+        if idx < 0 or idx >= len(cols): raise ValueError("Invalid column index for insert.")
+        if idx == 0 and cols[0] == "id": raise ValueError("The primary id column is generated automatically.")
+        row[idx] = clean_cell_value(value)
+    # Append-only semantics: never search for or overwrite an empty row slot.
+    rows.append(row)
+    atomic_write_text(next_id_file, f"{next_id + 1}\n", 0o600)
+    _commit_rows_unlocked(folder, cols, rows)
+    return row
+
+
+def append_record(db: str, table: str, mapping: dict[str, Any]) -> list[str]:
+    folder, columns_file, _ = table_paths(db, table)
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, _, _ = _read_table_unlocked(folder)
+        col_mapping: dict[int, str] = {}
+        for col, value in mapping.items():
+            if col not in cols: raise ValueError(f"Column '{col}' does not exist in table '{table}'.")
+            idx = cols.index(col)
+            if col == "id": raise ValueError("The primary id column is generated automatically.")
+            col_mapping[idx] = clean_cell_value(value)
+        if not col_mapping: raise ValueError("No valid column values were provided.")
+        return _append_mapping_unlocked(folder, cols, col_mapping)
+
+
+def api_append_record(db: str, table: str, values: Any) -> list[str]:
+    """Append an API record under one cross-thread/process critical section.
+
+    The schema read, mapping validation, ID allocation, shard generation and
+    manifest publication happen while the same table lock is held. The storage
+    generation and manifest are written atomically by _commit_rows_unlocked().
+    """
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, _, _ = _read_table_unlocked(folder)
+        if isinstance(values, dict):
+            mapping = {str(k): v for k, v in values.items()}
+        elif isinstance(values, list):
+            start = 1 if cols and cols[0] == "id" else 0
+            mapping = {cols[start + i]: value for i, value in enumerate(values)
+                       if start + i < len(cols)}
+        else:
+            raw = clean_cell_value(values)
+            parts = raw.split("|")
+            start = 1 if cols and cols[0] == "id" else 0
+            mapping = {cols[start + i]: value for i, value in enumerate(parts)
+                       if start + i < len(cols)}
+
+        col_mapping: dict[int, str] = {}
+        for column, value in mapping.items():
+            if column not in cols:
+                raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
+            if column == "id":
+                raise ValueError("The primary id column is generated automatically.")
+            col_mapping[cols.index(column)] = clean_cell_value(value)
+        if not col_mapping:
+            raise ValueError("No valid column values were provided.")
+        return _append_mapping_unlocked(folder, cols, col_mapping)
+
+
+def api_delete_record(db: str, table: str, target: str) -> int:
+    """Delete matching API record(s) with flock + atomic manifest publication."""
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        remaining = [row for row in rows
+                     if json.dumps(row, ensure_ascii=False) != target and " ".join(row) != target]
+        removed = len(rows) - len(remaining)
+        if removed:
+            _commit_rows_unlocked(folder, cols, remaining)
+        return removed
+
+
+def read_table(db: str, table: str) -> tuple[list[str], list[list[str]], pathlib.Path]:
+    """Read a consistent table snapshot; JSONL cells preserve embedded spaces."""
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table '{table}' does not exist in database '{db}'.")
+    with table_lock(folder):
+        cols, rows, data_file = _read_table_unlocked(folder)
+        rows = [[str(value) for value in row] for row in rows]
+        return cols, rows, data_file
+
+
+def _portable_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, bytes):
+        import base64
+        return "base64:" + base64.b64encode(value).decode("ascii")
+    return str(value)
+
+
+def _normalise_import_dataset(name: str, columns: Any, records: Any) -> dict[str, Any]:
+    name = valid_name(str(name).strip(), "import table name")
+    if not isinstance(records, list):
+        raise ValueError(f"Records for table '{name}' must be an array.")
+    source_columns: list[str] = []
+    if isinstance(columns, list):
+        for raw_column in columns:
+            column = valid_name(str(raw_column).strip(), "import column name")
+            if column in source_columns:
+                raise ValueError(f"Duplicate column '{column}' in imported table '{name}'.")
+            source_columns.append(column)
+    elif columns not in (None, ""):
+        raise ValueError(f"Columns for table '{name}' must be an array.")
+
+    raw_records: list[dict[str, Any]] = []
+    for index, record in enumerate(records, 1):
+        if isinstance(record, dict):
+            mapping = {str(key): value for key, value in record.items()}
+            for key in mapping:
+                column = valid_name(key.strip(), "import column name")
+                if column not in source_columns:
+                    source_columns.append(column)
+        elif isinstance(record, (list, tuple)):
+            if not source_columns and record:
+                source_columns = [f"column_{i + 1}" for i in range(len(record))]
+            if len(record) > len(source_columns):
+                raise ValueError(f"Record {index} in table '{name}' has more values than the declared columns.")
+            mapping = {source_columns[i]: value for i, value in enumerate(record)}
+        elif len(source_columns) == 1:
+            mapping = {source_columns[0]: record}
+        else:
+            raise ValueError(f"Record {index} in table '{name}' must be an object or an array.")
+        cleaned: dict[str, str] = {}
+        for key, value in mapping.items():
+            column = valid_name(str(key).strip(), "import column name")
+            cleaned[column] = clean_cell_value(_portable_value(value))
+        raw_records.append(cleaned)
+
+    if not source_columns and raw_records:
+        source_columns = list(raw_records[0])
+    for column in source_columns:
+        valid_name(column, "import column name")
+    return {"name": name, "columns": source_columns, "records": raw_records}
+
+
+def _datasets_from_json(data: Any, fallback_name: str) -> list[dict[str, Any]]:
+    datasets: list[dict[str, Any]] = []
+    if isinstance(data, list):
+        return [_normalise_import_dataset(fallback_name, None, data)]
+    if not isinstance(data, dict):
+        raise ValueError("JSON import must contain an object or an array.")
+
+    tables = data.get("tables")
+    if isinstance(tables, list):
+        for item in tables:
+            if not isinstance(item, dict):
+                raise ValueError("Each entry in the JSON 'tables' array must be an object.")
+            name = item.get("name") or item.get("table") or item.get("table_name")
+            if not name:
+                raise ValueError("A table name is missing from the JSON export.")
+            columns = item.get("columns")
+            records = item.get("records", item.get("rows", item.get("data", [])))
+            datasets.append(_normalise_import_dataset(str(name), columns, records))
+        return datasets
+
+    if isinstance(tables, dict):
+        for name, payload in tables.items():
+            if isinstance(payload, dict):
+                columns = payload.get("columns")
+                records = payload.get("records", payload.get("rows", payload.get("data", [])))
+            else:
+                columns, records = None, payload
+            datasets.append(_normalise_import_dataset(str(name), columns, records))
+        return datasets
+
+    record_key = next((key for key in ("records", "rows", "data") if isinstance(data.get(key), list)), None)
+    if record_key is not None:
+        name = data.get("table") or data.get("table_name") or data.get("name") or fallback_name
+        return [_normalise_import_dataset(str(name), data.get("columns"), data[record_key])]
+
+    if data and all(isinstance(value, (list, dict)) for value in data.values()):
+        for name, payload in data.items():
+            if isinstance(payload, dict) and any(k in payload for k in ("records", "rows", "data")):
+                columns = payload.get("columns")
+                records = payload.get("records", payload.get("rows", payload.get("data", [])))
+            else:
+                columns, records = None, payload if isinstance(payload, list) else [payload]
+            datasets.append(_normalise_import_dataset(str(name), columns, records))
+        return datasets
+
+    return [_normalise_import_dataset(fallback_name, list(data.keys()), [data])]
+
+
+def _read_csv_dataset(path: pathlib.Path, table_name: str | None = None,
+                      declared_columns: list[str] | None = None) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        sample = stream.read(8192)
+        stream.seek(0)
+        if declared_columns is None:
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+            except csv.Error:
+                dialect = csv.excel_tab if path.suffix.lower() == ".tsv" else csv.excel
+            reader = csv.DictReader(stream, dialect=dialect)
+            if not reader.fieldnames or any(not str(field or "").strip() for field in reader.fieldnames):
+                raise ValueError(f"CSV file '{path.name}' must have a non-empty header row.")
+            columns = [str(field).strip() for field in reader.fieldnames]
+        else:
+            columns = [str(column) for column in declared_columns]
+            reader = csv.DictReader(stream, fieldnames=columns)
+            first = next(reader, None)
+            if first and [str(first.get(col, "")) for col in columns] == columns:
+                pass
+            elif first is not None:
+                stream.seek(0)
+                reader = csv.DictReader(stream, fieldnames=columns)
+        records: list[dict[str, Any]] = []
+        for line_no, row in enumerate(reader, 2):
+            if None in row:
+                raise ValueError(f"CSV file '{path.name}' has extra fields near line {line_no}.")
+            records.append({column: row.get(column, "") or "" for column in columns})
+            if len(records) > MAX_IMPORT_ROWS:
+                raise ValueError(f"CSV file '{path.name}' exceeds the {MAX_IMPORT_ROWS:,}-record import limit.")
+    return _normalise_import_dataset(table_name or path.stem, columns, records)
+
+
+def _split_sql_statements(source: str) -> list[str]:
+    statements: list[str] = []
+    buffer: list[str] = []
+    quote: str | None = None
+    line_comment = False
+    block_comment = False
+    i = 0
+    while i < len(source):
+        char = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+                buffer.append("\n")
+            i += 1
+            continue
+        if block_comment:
+            if char == "*" and nxt == "/":
+                block_comment = False
+                buffer.append(" ")
+                i += 2
+            else:
+                i += 1
+            continue
+        if quote:
+            buffer.append(char)
+            closing = "]" if quote == "[" else quote
+            if char == closing:
+                if nxt == closing and quote != "[":
+                    buffer.append(nxt)
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if char == "-" and nxt == "-":
+            line_comment = True
+            i += 2
+            continue
+        if char == "/" and nxt == "*":
+            block_comment = True
+            i += 2
+            continue
+        if char in ("'", '"', "`", "["):
+            quote = char
+            buffer.append(char)
+            i += 1
+            continue
+        if char == ";":
+            statement = "".join(buffer).strip()
+            if statement:
+                statements.append(statement)
+            buffer.clear()
+        else:
+            buffer.append(char)
+        i += 1
+    if quote or block_comment:
+        raise ValueError("SQL import contains an unterminated quoted value or comment.")
+    trailing = "".join(buffer).strip()
+    if trailing:
+        raise ValueError("SQL import ends with an incomplete statement (missing semicolon).")
+    return statements
+
+
+def _datasets_from_sql(path: pathlib.Path, source: str) -> list[dict[str, Any]]:
+    memory = sqlite3.connect(":memory:")
+    started = time.monotonic()
+    memory.set_progress_handler(lambda: 1 if time.monotonic() - started > 8 else 0, 1000)
+    try:
+        accepted = 0
+        for statement in _split_sql_statements(source):
+            normalised = statement.lstrip()
+            upper = normalised.upper()
+            if upper.startswith(("BEGIN", "COMMIT", "END", "ROLLBACK")):
+                continue
+            if re.match(r"^PRAGMA\s+(?:foreign_keys|defer_foreign_keys)\s*=\s*(?:ON|OFF)\s*$", normalised, re.IGNORECASE):
+                continue
+            if re.match(r"^CREATE\s+(?:UNIQUE\s+)?INDEX\b", normalised, re.IGNORECASE):
+                continue
+            if re.match(r"^CREATE\s+TABLE\b", normalised, re.IGNORECASE):
+                if re.search(r"\bAS\s+SELECT\b", normalised, re.IGNORECASE):
+                    raise ValueError("SQL import does not allow CREATE TABLE AS SELECT statements.")
+            elif re.match(r"^INSERT\s+(?:OR\s+\w+\s+)?INTO\b", normalised, re.IGNORECASE):
+                if re.match(r"^INSERT\s+INTO\s+[\"`\[]?sqlite_", normalised, re.IGNORECASE):
+                    continue
+            elif re.match(r"^REPLACE\s+INTO\b", normalised, re.IGNORECASE):
+                if re.match(r"^REPLACE\s+INTO\s+[\"`\[]?sqlite_", normalised, re.IGNORECASE):
+                    continue
+            else:
+                raise ValueError("SQL import only accepts CREATE TABLE, INSERT, REPLACE and transaction wrapper statements. Other SQL commands are blocked.")
+            if len(normalised.encode("utf-8")) > 8 * 1024 * 1024:
+                raise ValueError("A SQL statement exceeds the 8 MiB safety limit.")
+            try:
+                memory.execute(statement)
+                accepted += 1
+            except sqlite3.Error as exc:
+                raise ValueError(f"SQL import could not interpret a statement: {exc}") from exc
+        if not accepted:
+            raise ValueError("The SQL file contains no supported table or data statements.")
+        table_names = [row[0] for row in memory.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
+        datasets = []
+        total_rows = 0
+        for table_name in table_names:
+            escaped = '"' + table_name.replace('"', '""') + '"'
+            columns = [row[1] for row in memory.execute(f"PRAGMA table_info({escaped})")]
+            result = memory.execute(f"SELECT * FROM {escaped}")
+            records = []
+            for row in result:
+                records.append({columns[i]: row[i] for i in range(len(columns))})
+                total_rows += 1
+                if total_rows > MAX_IMPORT_ROWS:
+                    raise ValueError(f"SQL import exceeds the {MAX_IMPORT_ROWS:,}-record limit.")
+            datasets.append(_normalise_import_dataset(table_name, columns, records))
+        if not datasets:
+            raise ValueError("The SQL file did not produce any importable user tables.")
+        return datasets
+    finally:
+        memory.close()
+
+
+def _datasets_from_sqlite(path: pathlib.Path) -> list[dict[str, Any]]:
+    uri = path.resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.execute("PRAGMA query_only=ON")
+    started = time.monotonic()
+    connection.set_progress_handler(lambda: 1 if time.monotonic() - started > 8 else 0, 1000)
+    try:
+        table_names = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
+        if not table_names:
+            raise ValueError("The SQLite database contains no importable user tables.")
+        datasets = []
+        total_rows = 0
+        for table_name in table_names:
+            escaped = '"' + table_name.replace('"', '""') + '"'
+            columns = [row[1] for row in connection.execute(f"PRAGMA table_info({escaped})")]
+            records = []
+            for row in connection.execute(f"SELECT * FROM {escaped}"):
+                records.append({columns[i]: row[i] for i in range(len(columns))})
+                total_rows += 1
+                if total_rows > MAX_IMPORT_ROWS:
+                    raise ValueError(f"SQLite import exceeds the {MAX_IMPORT_ROWS:,}-record limit.")
+            datasets.append(_normalise_import_dataset(table_name, columns, records))
+        return datasets
+    except sqlite3.Error as exc:
+        raise ValueError(f"Could not read SQLite database '{path.name}': {exc}") from exc
+    finally:
+        connection.close()
+
+
+def _datasets_from_xml(path: pathlib.Path, source: str) -> list[dict[str, Any]]:
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid XML file '{path.name}': {exc}") from exc
+    elements = list(root)
+    if not elements:
+        elements = [root]
+    records: list[dict[str, Any]] = []
+    for element in elements:
+        mapping: dict[str, Any] = dict(element.attrib)
+        for child in list(element):
+            mapping[child.tag] = "".join(child.itertext()).strip()
+        if not mapping:
+            mapping[element.tag] = (element.text or "").strip()
+        records.append(mapping)
+    return [_normalise_import_dataset(path.stem, None, records)]
+
+
+def _load_import_file(path: pathlib.Path) -> list[dict[str, Any]]:
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Import file does not exist: {path}")
+    size = path.stat().st_size
+    if size > MAX_IMPORT_BYTES:
+        raise ValueError(f"Import file exceeds the {MAX_IMPORT_BYTES // (1024 * 1024)} MiB size limit.")
+    with path.open("rb") as stream:
+        signature = stream.read(32)
+    if signature.startswith(b"SQLite format 3\x00"):
+        return _datasets_from_sqlite(path)
+    suffix = path.suffix.lower()
+    if suffix in (".csv", ".tsv"):
+        return [_read_csv_dataset(path)]
+    raw = path.read_text(encoding="utf-8-sig")
+    if suffix in (".jsonl", ".ndjson"):
+        records = []
+        for line_no, line in enumerate(raw.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON Lines record at line {line_no}: {exc}") from exc
+            if len(records) > MAX_IMPORT_ROWS:
+                raise ValueError(f"JSON Lines import exceeds the {MAX_IMPORT_ROWS:,}-record limit.")
+        return [_normalise_import_dataset(path.stem, None, records)]
+    if suffix == ".sql":
+        return _datasets_from_sql(path, raw)
+    if suffix == ".xml" or raw.lstrip().startswith("<?xml"):
+        return _datasets_from_xml(path, raw)
+    if suffix == ".json" or raw.lstrip().startswith(("{", "[")):
+        try:
+            return _datasets_from_json(json.loads(raw), path.stem)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON file '{path.name}': {exc}") from exc
+    try:
+        return [_read_csv_dataset(path)]
+    except (UnicodeDecodeError, csv.Error, ValueError) as exc:
+        raise ValueError(f"Unsupported import format for '{path.name}'. Use JSON, JSONL/NDJSON, CSV, TSV, XML, SQLite, or a SQLite-compatible SQL dump. {exc}") from exc
+
+
+def _load_import_directory(folder: pathlib.Path) -> list[dict[str, Any]]:
+    manifest_path = folder / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid CSV package manifest: {exc}") from exc
+        if manifest.get("format") == "custom-db-manager-csv-package":
+            datasets = []
+            for item in manifest.get("tables", []):
+                if not isinstance(item, dict) or not item.get("name") or not item.get("file"):
+                    raise ValueError("The CSV package manifest contains an invalid table entry.")
+                relative = pathlib.PurePosixPath(str(item["file"]))
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError("The CSV package manifest contains an unsafe file path.")
+                source = (folder / pathlib.Path(*relative.parts)).resolve()
+                if folder.resolve() not in source.parents:
+                    raise ValueError("The CSV package references a file outside its package directory.")
+                if source.stat().st_size > MAX_IMPORT_BYTES:
+                    raise ValueError(f"CSV table '{item['name']}' exceeds the import size limit.")
+                datasets.append(_read_csv_dataset(source, str(item["name"]), item.get("columns")))
+            return datasets
+
+    allowed = {".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".xml", ".sql", ".sqlite", ".sqlite3", ".db"}
+    files = sorted(item for item in folder.iterdir() if item.is_file() and item.suffix.lower() in allowed)
+    if not files:
+        raise ValueError(f"No supported import files were found in directory: {folder}")
+    datasets: list[dict[str, Any]] = []
+    for item in files:
+        if item.name == "manifest.json":
+            continue
+        datasets.extend(_load_import_file(item))
+    return datasets
+
+
+def _merge_import_datasets(datasets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for dataset in datasets:
+        name = valid_name(str(dataset["name"]), "import table name")
+        if name not in merged:
+            merged[name] = {"name": name, "columns": list(dataset["columns"]), "records": list(dataset["records"])}
+            continue
+        target = merged[name]
+        for column in dataset["columns"]:
+            if column not in target["columns"]:
+                target["columns"].append(column)
+        target["records"].extend(dataset["records"])
+    total = sum(len(item["records"]) for item in merged.values())
+    if total > MAX_IMPORT_ROWS:
+        raise ValueError(f"Import exceeds the {MAX_IMPORT_ROWS:,}-record total limit.")
+    if not merged:
+        raise ValueError("No importable tables were found in the selected source.")
+    for dataset in merged.values():
+        for record in dataset["records"]:
+            for key, value in record.items():
+                valid_name(key, "import column name")
+                clean_cell_value(_portable_value(value))
+    return list(merged.values())
+
+
+def import_database(db: str, source: str, dry_run: bool = False) -> None:
+    source_path = pathlib.Path(source).expanduser()
+    if not dry_run:
+        emit_webhook_event(db, "data.import_started", {"source": source_path.name, "dry_run": False})
+    try:
+        if not source_path.exists():
+            raise FileNotFoundError(f"Import path does not exist: {source_path}")
+        if source_path.is_dir():
+            datasets = _load_import_directory(source_path)
+        else:
+            datasets = _load_import_file(source_path)
+        datasets = _merge_import_datasets(datasets)
+    except Exception as exc:
+        emit_webhook_event(db, "data.validation_failed", {"source": source_path.name, "error": str(exc)})
+        raise
+    table_count = 0
+    record_count = 0
+    regenerated_tables: list[str] = []
+    plan = []
+    for dataset in datasets:
+        folder = DB_ROOT / db / "tables" / dataset["name"]
+        exists = folder.is_dir()
+        current_columns = []
+        current_rows = []
+        if exists:
+            lock_path = folder / ".table.lock"
+            if lock_path.exists():
+                with file_lock(lock_path, create_parent=False):
+                    current_columns = _read_columns_unlocked(folder)
+                    current_rows = _legacy_rows_unlocked(folder, current_columns)
+                    manifest = _read_manifest_unlocked(folder)
+                    if manifest is not None:
+                        current_rows = _load_shard_rows_unlocked(folder, manifest, current_columns)
+            else:
+                current_columns = _read_columns_unlocked(folder)
+                current_rows = _legacy_rows_unlocked(folder, current_columns)
+                manifest = _read_manifest_unlocked(folder)
+                if manifest is not None:
+                    current_rows = _load_shard_rows_unlocked(folder, manifest, current_columns)
+        source_columns = list(dataset["columns"])
+        if "id" not in source_columns: source_columns.insert(0, "id")
+        plan.append({"table": dataset["name"], "records": len(dataset["records"]),
+                     "new_table": not exists,
+                     "new_columns": [col for col in source_columns if col != "id" and col not in current_columns],
+                     "existing_records": len(current_rows)})
+    if dry_run:
+        print(json.dumps({"status": "valid", "database": db, "source": str(source_path),
+                          "table_count": len(plan), "record_count": sum(x["records"] for x in plan),
+                          "plan": plan, "writes_performed": False}, ensure_ascii=False, indent=2))
+        return
+    cprint(f"[IMPORT] Source interpreted successfully: {source_path}", CYAN)
+    for dataset in datasets:
+        name = dataset["name"]
+        d = ensure_db_layout(db)
+        folder = d["tables"] / name
+        is_new = not folder.is_dir()
+        if is_new:
+            table_create(db, [name])
+        imported_columns = list(dataset["columns"])
+        if "id" not in imported_columns:
+            imported_columns.insert(0, "id")
+        with edit_table(db, name) as (columns, rows, _):
+            for column in imported_columns:
+                if column == "id":
+                    continue
+                valid_name(column, "import column name")
+                if column not in columns:
+                    columns.append(column)
+                    for existing in rows:
+                        existing.append("")
+
+            next_id = max((int(row[0]) for row in rows if row and row[0].isdigit()), default=0) + 1
+            source_ids = [str(item.get("id", "")) for item in dataset["records"]]
+            preserve_ids = bool(is_new and source_ids and all(value.isdigit() and int(value) > 0 for value in source_ids)
+                                and len(set(source_ids)) == len(source_ids))
+            if not preserve_ids and dataset["records"]:
+                regenerated_tables.append(name)
+            next_auto_id = next_id
+            for record in dataset["records"]:
+                row = [""] * len(columns)
+                if preserve_ids:
+                    row[0] = str(int(record["id"]))
+                else:
+                    row[0] = str(next_auto_id)
+                    next_auto_id += 1
+                for column, value in record.items():
+                    if column == "id":
+                        continue
+                    if column not in columns:
+                        raise ValueError(f"Column '{column}' could not be added to table '{name}'.")
+                    row[columns.index(column)] = clean_cell_value(_portable_value(value))
+                rows.append(row)
+            inserted = len(dataset["records"])
+        table_count += 1
+        record_count += inserted
+        cprint(f"[IMPORT] Table '{name}': {inserted:,} record(s) inserted successfully.")
+    cprint(f"[IMPORT] SUCCESS: {record_count:,} record(s) imported into {table_count} table(s) in database '{db}'.")
+    cprint("[IMPORT] Existing destination records were preserved; imported rows were appended.", YELLOW)
+    if regenerated_tables:
+        cprint("[IMPORT] Destination IDs were generated for tables: " + ", ".join(regenerated_tables), YELLOW)
+    emit_webhook_event(db, "data.imported", {"source": source_path.name, "table_count": table_count, "record_count": record_count})
+
+
+def _choose_export_directory(db: str) -> pathlib.Path:
+    local = dirs(db)["base"] / "exports"
+    shared = ROOT / "exports"
+    print(f"{CYAN}Choose an export destination:{RESET}")
+    print(f"  1. Database folder: {local}")
+    print(f"  2. Shared exports folder: {shared}")
+    print("  3. Custom directory")
+    choice = prompt_value("Destination (1/2/3)", "1")
+    if choice == "1":
+        target = local
+    elif choice == "2":
+        target = shared
+    elif choice == "3":
+        custom = prompt_value("Enter destination directory")
+        if not custom:
+            raise ValueError("A custom export directory is required.")
+        target = pathlib.Path(custom).expanduser()
+    else:
+        raise ValueError("Choose 1, 2, or 3 for the export destination.")
+    target.mkdir(parents=True, exist_ok=True)
+    if not target.is_dir():
+        raise ValueError(f"Export destination is not a directory: {target}")
+    return target.resolve()
+
+
+def _database_export_payload(db: str) -> dict[str, Any]:
+    d = ensure_db_layout(db)
+    tables = []
+    for folder in sorted((p for p in d["tables"].iterdir() if p.is_dir()), key=lambda p: p.name.casefold()):
+        columns, rows, _ = read_table(db, folder.name)
+        records = [{column: (row[index] if index < len(row) else "")
+                    for index, column in enumerate(columns)} for row in rows]
+        tables.append({"name": folder.name, "columns": columns, "records": records})
+    return {
+        "format": INTERCHANGE_FORMAT,
+        "format_version": INTERCHANGE_VERSION,
+        "exporter": "Custom DB Manager",
+        "exporter_version": APP_VERSION,
+        "database": db,
+        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "encoding": "UTF-8",
+        "value_type": "string",
+        "tables": tables,
+    }
+
+
+def _export_json(db: str, destination: pathlib.Path, force: bool) -> pathlib.Path | None:
+    target = destination / f"{db}.json"
+    if target.exists() and not force:
+        answer = input(f"Export file '{target}' already exists. Replace it? (yes/no): ").strip().lower()
+        if answer != "yes":
+            cprint("Export cancelled.", YELLOW)
+            return target
+    atomic_write_json(target, _database_export_payload(db), 0o600)
+    return target
+
+
+def _export_csv_package(db: str, destination: pathlib.Path, force: bool) -> pathlib.Path | None:
+    target = destination / db
+    if target.exists() and not force:
+        answer = input(f"CSV export folder '{target}' already exists. Replace it? (yes/no): ").strip().lower()
+        if answer != "yes":
+            cprint("Export cancelled.", YELLOW)
+            return None
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"CSV export target exists and is not a directory: {target}")
+    stage = pathlib.Path(tempfile.mkdtemp(prefix=f".{db}.export-", dir=str(destination)))
+    previous = None
+    try:
+        table_dir = stage / "tables"
+        table_dir.mkdir(mode=0o700)
+        entries = []
+        d = ensure_db_layout(db)
+        table_folders = sorted((p for p in d["tables"].iterdir() if p.is_dir()), key=lambda p: p.name.casefold())
+        for index, folder in enumerate(table_folders, 1):
+            columns, rows, _ = read_table(db, folder.name)
+            filename = f"table_{index:04d}.csv"
+            csv_path = table_dir / filename
+            with csv_path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, dialect="excel", lineterminator="\n")
+                writer.writerow(columns)
+                for row in rows:
+                    writer.writerow([row[i] if i < len(row) else "" for i in range(len(columns))])
+            os.chmod(csv_path, 0o600)
+            entries.append({"name": folder.name, "file": f"tables/{filename}", "columns": columns,
+                            "record_count": len(rows)})
+        manifest = {"format": "custom-db-manager-csv-package", "format_version": INTERCHANGE_VERSION,
+                    "database": db, "exporter": "Custom DB Manager", "exporter_version": APP_VERSION,
+                    "encoding": "UTF-8", "tables": entries}
+        atomic_write_json(stage / "manifest.json", manifest, 0o600)
+        if target.exists():
+            previous = destination / f".{db}.previous-{uuid.uuid4().hex}"
+            target.rename(previous)
+        try:
+            stage.rename(target)
+        except Exception:
+            if previous and previous.exists():
+                previous.rename(target)
+                previous = None
+            raise
+        if previous and previous.exists():
+            shutil.rmtree(previous)
+        return target
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def export_database(db: str, args: list[str]) -> None:
+    output_format = "json"
+    force = False
+    destination_arg = None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == "--force":
+            force = True
+        elif item == "--format":
+            index += 1
+            if index >= len(args):
+                raise ValueError("Usage: export [path] [--format json|csv] [--force]")
+            output_format = args[index].lower()
+        elif item.startswith("--format="):
+            output_format = item.split("=", 1)[1].lower()
+        elif item.startswith("-"):
+            raise ValueError(f"Unknown export option: {item}")
+        elif destination_arg is None:
+            destination_arg = item
+        else:
+            raise ValueError("Usage: export [path] [--format json|csv] [--force]")
+        index += 1
+    if output_format not in ("json", "csv"):
+        raise ValueError("Export format must be 'json' or 'csv'.")
+    destination = pathlib.Path(destination_arg).expanduser() if destination_arg else _choose_export_directory(db)
+    destination.mkdir(parents=True, exist_ok=True)
+    if not destination.is_dir():
+        raise ValueError(f"Export destination is not a directory: {destination}")
+    destination = destination.resolve()
+    result = (_export_json(db, destination, force) if output_format == "json"
+              else _export_csv_package(db, destination, force))
+    if result is not None and result.exists():
+        cprint(f"[EXPORT] SUCCESS: database '{db}' exported as {output_format.upper()}.")
+        cprint(f"[EXPORT] Output: {result}", CYAN)
+        cprint("[EXPORT] API credentials, private keys, runtime files, and backup archives are not included.", YELLOW)
+
+
+def write_table(columns: list[str], rows: list[list[str]], data_file: pathlib.Path) -> None:
+    folder = data_file.parent
+    with table_lock(folder):
+        if not columns: columns = ["id"]
+        atomic_write_text(folder / "columns", "".join(c + "\n" for c in columns), 0o600)
+        _ensure_storage_unlocked(folder, columns)
+        _commit_rows_unlocked(folder, columns, rows)
+
+
+@contextlib.contextmanager
+def edit_table(db: str, table: str):
+    folder, _, data_file = table_paths(db, table)
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist in database '{db}'.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        yield cols, rows, data_file
+        atomic_write_text(folder / "columns", "".join(c + "\n" for c in cols), 0o600)
+        _commit_rows_unlocked(folder, cols, rows)
+
+
+def replace_table_rows(db: str, table: str, cols: list[str], rows: list[list[str]]) -> None:
+    folder, _, _ = table_paths(db, table)
+    with table_lock(folder):
+        _ensure_storage_unlocked(folder, cols)
+        _commit_rows_unlocked(folder, cols, rows)
+
+
+def search_rows(db: str, table: str, column: str, value: str,
+                cols: list[str] | None = None, rows: list[list[str]] | None = None) -> list[list[str]]:
+    folder, _, _ = table_paths(db, table)
+    with table_lock(folder):
+        current_cols, current_rows, _ = _read_table_unlocked(folder)
+        # Always search the same locked snapshot as the index manifest; callers
+        # cannot pass a stale row snapshot from before a concurrent update.
+        if column not in current_cols: raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
+        manifest = _read_manifest_unlocked(folder) or {}
+        index_name = manifest.get("index")
+        if index_name:
+            generation_dir = _storage_paths(folder)[2] / str(manifest["generation"])
+            index_path = generation_dir / index_name
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                ids = set(index.get(column, {}).get(value, []))
+                return [row for row in current_rows if row and int(row[0]) in ids]
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+        idx = current_cols.index(column)
+        return [row for row in current_rows if idx < len(row) and row[idx] == value]
+
+
+def search_table(db: str, args: list[str]) -> None:
+    if len(args) < 3: raise ValueError('Usage: search <table[,table...]> <column> "<value with spaces>"')
+    tables = _csv_names([args[0]])
+    column = args[1]
+    value = " ".join(args[2:])
+    for table in tables:
+        cols, rows = read_table(db, table)[:2]
+        matches = search_rows(db, table, column, value, cols, rows)
+        print(f"{CYAN}{BOLD}Search results: {table}.{column} = '{value}'{RESET}")
+        if not matches:
+            print("  (No matching records)")
+            continue
+        for row in matches:
+            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
+
+
+def index_command(db: str, args: list[str]) -> None:
+    if len(args) != 2: raise ValueError("Usage: index <table> <on|off|rebuild|status>")
+    table, action = args[0], args[1].lower()
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        marker = folder / ".index_enabled"
+        if action == "status":
+            enabled = _index_enabled_unlocked(folder)
+            manifest = _read_manifest_unlocked(folder) or {}
+            print(f"Index for '{table}': {'enabled' if enabled and manifest.get('index') else 'disabled'}")
+            return
+        if action not in ("on", "off", "rebuild"):
+            raise ValueError("Index action must be on, off, rebuild or status.")
+        atomic_write_text(marker, ("false" if action == "off" else "true") + "\n", 0o600)
+        _commit_rows_unlocked(folder, cols, rows)
+        cprint(f"Index for table '{table}' is now {'disabled' if action == 'off' else 'enabled and rebuilt'}.")
+
+def list_databases() -> None:
+    items = sorted(p.name for p in DB_ROOT.iterdir() if p.is_dir() and (p / f"{p.name}.db").is_file()) if DB_ROOT.exists() else []
+    if not items:
+        cprint("Error: No databases exist.", RED)
+        return
+    print(f"{CYAN}{BOLD}Available databases:{RESET}")
+    for name in items:
+        print(f"  - {GREEN}{name}{RESET}")
+
+
+def _format_bytes(value: int) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            return f"{value:,} B" if unit == "B" else f"{amount:.2f} {unit} ({value:,} B)"
+        amount /= 1024
+    return f"{value:,} B"
+
+
+def _storage_box(title: str, headers: list[str], rows: list[list[str]]) -> None:
+    rows = [[str(value) for value in row] for row in rows]
+    widths = [max(len(str(headers[i])), *(len(row[i]) for row in rows)) if rows else len(str(headers[i])) for i in range(len(headers))]
+    total = sum(widths) + 3 * len(widths) + 1
+    print(f"{CYAN}{BOLD}{title}{RESET}")
+    print("┌" + "┬".join("─" * (width + 2) for width in widths) + "┐")
+    print("│ " + " │ ".join(str(headers[i]).ljust(widths[i]) for i in range(len(headers))) + " │")
+    print("├" + "┼".join("─" * (width + 2) for width in widths) + "┤")
+    for row in rows:
+        print("│ " + " │ ".join(row[i].ljust(widths[i]) for i in range(len(headers))) + " │")
+    if not rows:
+        print("│ " + " │ ".join("-".ljust(widths[i]) for i in range(len(headers))) + " │")
+    print("└" + "┴".join("─" * (width + 2) for width in widths) + "┘")
+
+
+def _regular_tree_entries(root: pathlib.Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if not root.exists(): return entries
+    for current, directory_names, file_names in os.walk(root, topdown=True, followlinks=False):
+        base = pathlib.Path(current)
+        retained = []
+        for name in sorted(directory_names):
+            path = base / name
+            try: info = path.lstat()
+            except OSError: continue
+            is_link = path.is_symlink()
+            entries.append({"path": str(path.relative_to(root)), "type": "symlink" if is_link else "directory",
+                            "bytes": int(info.st_size), "file_bytes": int(info.st_size) if is_link else 0})
+            if not path.is_symlink(): retained.append(name)
+        directory_names[:] = retained
+        for name in sorted(file_names):
+            path = base / name
+            try: info = path.lstat()
+            except OSError: continue
+            kind = "symlink" if path.is_symlink() else ("file" if path.is_file() else "other")
+            entries.append({"path": str(path.relative_to(root)), "type": kind, "bytes": int(info.st_size), "file_bytes": int(info.st_size) if kind in {"file", "symlink"} else 0})
+    return entries
+
+
+def table_metrics(db: str, table: str) -> dict[str, Any]:
+    folder = dirs(db)["tables"] / valid_name(table, "table name")
+    if not folder.is_dir() or folder.is_symlink(): raise FileNotFoundError(f"Table '{table}' does not exist.")
+    columns, rows, _ = read_table(db, table)
+    disk_bytes = sum(item["file_bytes"] for item in _regular_tree_entries(folder))
+    return {"table": table, "record_count": len(rows), "column_count": len(columns),
+            "index_status": "enabled" if _index_enabled_unlocked(folder) else "disabled",
+            "disk_bytes": disk_bytes, "columns": columns}
+
+
+def _workspace_file_bytes(root: pathlib.Path) -> int:
+    total = 0
+    for item in _regular_tree_entries(root):
+        if item["type"] == "file": total += item["bytes"]
+    return total
+
+
+def storage_usage(active_db: str, args: list[str]) -> None:
+    options: dict[str, Any] = {"db": None, "table": None, "column": None, "row": None,
+                               "files_only": False, "summary": False, "json": False}
+    aliases = {"--db": "db", "--database": "db", "--table": "table", "--column": "column",
+               "--row": "row", "--record": "row", "--line": "row"}
+    i = 0
+    while i < len(args):
+        item = args[i]
+        if item in {"--files-only", "--summary", "--json"}:
+            options[{"--files-only": "files_only", "--summary": "summary", "--json": "json"}[item]] = True
+        elif item in aliases:
+            i += 1
+            if i >= len(args): raise ValueError(f"{item} requires a value.")
+            options[aliases[item]] = args[i]
+        elif "=" in item and item.startswith("--"):
+            key, value = item.split("=", 1)
+            key_name = aliases.get(key)
+            if not key_name: raise ValueError(f"Unknown storage_usage option: {key}")
+            options[key_name] = value
+        else:
+            raise ValueError(f"Unknown storage_usage option: {item}")
+        i += 1
+    if options["db"]:
+        options["db"] = valid_name(str(options["db"]), "database name")
+    if options["table"]:
+        options["table"] = valid_name(str(options["table"]), "table name")
+    if not options["json"]:
+        show_cli_banner()
+    root = pathlib.Path.cwd().resolve()
+    tree = _regular_tree_entries(root)
+    project_file_bytes = sum(entry["file_bytes"] for entry in tree)
+    db_items = []
+    if options["db"] and not (DB_ROOT / str(options["db"])).is_dir():
+        raise FileNotFoundError(f"Database '{options['db']}' does not exist.")
+    if DB_ROOT.exists() and not DB_ROOT.is_symlink():
+        for base in sorted(DB_ROOT.iterdir(), key=lambda item: item.name.casefold()):
+            if not base.is_dir() or base.is_symlink(): continue
+            if options["db"] and base.name != options["db"]: continue
+            try: valid_name(base.name, "database name")
+            except ValueError: continue
+            files = _regular_tree_entries(base)
+            file_bytes = sum(entry["file_bytes"] for entry in files)
+            table_root = base / "tables"
+            tables = []
+            if table_root.is_dir() and not table_root.is_symlink():
+                for table_dir in sorted(table_root.iterdir(), key=lambda item: item.name.casefold()):
+                    if not table_dir.is_dir() or table_dir.is_symlink(): continue
+                    if options["table"] and table_dir.name != options["table"]: continue
+                    if options["files_only"]:
+                        tables.append({"table": table_dir.name, "filesystem": _regular_tree_entries(table_dir)})
+                        continue
+                    try:
+                        cols, rows, _ = read_table(base.name, table_dir.name)
+                    except Exception as exc:
+                        tables.append({"table": table_dir.name, "error": str(exc)})
+                        continue
+                    if options["column"] and options["column"] not in cols:
+                        raise ValueError(f"Column '{options['column']}' does not exist in table '{table_dir.name}'.")
+                    col_items = []
+                    for col_index, column in enumerate(cols):
+                        if options["column"] and column != options["column"]: continue
+                        value_bytes = sum(len((row[col_index] if col_index < len(row) else "").encode("utf-8")) for row in rows)
+                        definition_bytes = len(column.encode("utf-8")) + 1
+                        col_items.append({"column": column, "definition_bytes": definition_bytes,
+                                          "value_bytes": value_bytes, "total_logical_bytes": definition_bytes + value_bytes})
+                    row_items = []
+                    for row in rows:
+                        row_id = row[0] if row else ""
+                        if options["row"] is not None and row_id != str(options["row"]): continue
+                        values = row[:len(cols)] + [""] * max(0, len(cols) - len(row))
+                        serialized = json.dumps({"id": int(row_id) if row_id.isdigit() else row_id, "values": values},
+                                                ensure_ascii=False, separators=(",", ":")) + "\n"
+                        row_items.append({"id": row_id, "logical_bytes": len(serialized.encode("utf-8")),
+                                          "file_bytes": len(serialized.encode("utf-8"))})
+                    tables.append({"table": table_dir.name, "record_count": len(rows), "column_count": len(cols),
+                                   "index_status": "enabled" if _index_enabled_unlocked(table_dir) else "disabled",
+                                   "disk_bytes": sum(entry["bytes"] for entry in _regular_tree_entries(table_dir) if entry["type"] == "file"),
+                                   "columns": col_items, "rows": row_items,
+                                   "filesystem": _regular_tree_entries(table_dir)})
+            db_items.append({"database": base.name, "total_bytes": file_bytes, "filesystem": files, "tables": tables})
+    addon_files = _regular_tree_entries(ADDON_ROOT) if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink() else []
+    addon_registry = _addon_registry_read() if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink() else {"addons": {}}
+    addon_metrics = {"directory": str(ADDON_ROOT), "addon_count": len(addon_registry.get("addons", {})),
+                     "file_count": sum(1 for entry in addon_files if entry.get("type") == "file"),
+                     "file_bytes": sum(entry.get("bytes", 0) for entry in addon_files if entry.get("type") == "file"),
+                     "filesystem": addon_files}
+    payload = {"status": "success", "workspace_root": str(root), "project_file_bytes": project_file_bytes,
+               "project_file_bytes_human": _format_bytes(project_file_bytes), "scope": "workspace root only; symbolic links are not traversed",
+               "database_count": len(db_items), "databases": db_items, "addons": addon_metrics,
+               "options": options}
+    if options["json"]:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    print(f"{BOLD}{CYAN}PROJECT ROOT SUMMARY{RESET}")
+    _storage_box("PROJECT STORAGE", ["Workspace Root", "Exact File Bytes", "Human-Readable"],
+                 [[str(root), str(project_file_bytes), _format_bytes(project_file_bytes)]])
+    if options["summary"]:
+        _storage_box("DATABASE TOTALS", ["Database", "Exact File Bytes", "Human-Readable"],
+                     [[item["database"], str(item["total_bytes"]), _format_bytes(item["total_bytes"])] for item in db_items])
+        _storage_box("ADDON STORAGE", ["Registered Addons", "Files", "Exact File Bytes", "Human-Readable"],
+                     [[str(addon_metrics["addon_count"]), str(addon_metrics["file_count"]), str(addon_metrics["file_bytes"]), _format_bytes(addon_metrics["file_bytes"]) ]])
+    elif not options["files_only"]:
+        _storage_box("PROJECT FILESYSTEM TREE", ["Path", "Type", "Raw Bytes"],
+                     [[entry["path"], entry["type"], str(entry["bytes"])] for entry in tree])
+    if not options["summary"]:
+        for database in db_items:
+            print(f"\n{BOLD}{CYAN}DATABASE SUMMARY: {database['database']}{RESET}")
+            _storage_box("DATABASE STORAGE", ["Database", "Exact File Bytes", "Human-Readable"],
+                         [[database["database"], str(database["total_bytes"]), _format_bytes(database["total_bytes"])]])
+            if not options["files_only"]:
+                for table in database["tables"]:
+                    if "error" in table:
+                        print(f"[STORAGE] {table['table']}: {table['error']}")
+                        continue
+                    if "record_count" in table:
+                        print(f"\n{BOLD}Table: {table['table']} — {table['record_count']:,} records, {table['column_count']} columns, index {table['index_status']}, {_format_bytes(table['disk_bytes'])}{RESET}")
+                        if table.get("columns"):
+                            _storage_box("COLUMN BYTE FOOTPRINT", ["Column", "Definition Bytes", "Value Bytes", "Total Logical Bytes"],
+                                         [[col["column"], str(col["definition_bytes"]), str(col["value_bytes"]), str(col["total_logical_bytes"])] for col in table["columns"]])
+                        if table.get("rows"):
+                            _storage_box("RECORD BYTE FOOTPRINT", ["Record ID", "Serialized UTF-8 Bytes"],
+                                         [[row["id"], str(row["logical_bytes"])] for row in table["rows"]])
+            if not options["summary"]:
+                _storage_box("DATABASE FILESYSTEM TREE", ["Path", "Type", "Raw Bytes"],
+                             [[entry["path"], entry["type"], str(entry["bytes"])] for entry in database["filesystem"]])
+    if options["files_only"]:
+        _storage_box("WORKSPACE FILESYSTEM TREE", ["Path", "Type", "Raw Bytes"],
+                     [[entry["path"], entry["type"], str(entry["bytes"])] for entry in tree])
+
+
+def database_describe(db: str, metadata_only: bool = False) -> None:
+    db = valid_name(db, "database name")
+    if not (db_dir(db) / f"{db}.db").is_file():
+        raise FileNotFoundError(f"Database '{db}' does not exist.")
+    d = ensure_db_layout(db)
+    meta = d["base"] / f"{db}.db"
+    print(f"{CYAN}{BOLD}Database Structure for '{db}':{RESET}")
+    if meta.exists():
+        try:
+            print(json.dumps(json.loads(meta.read_text(encoding="utf-8")), indent=2, ensure_ascii=False))
+        except Exception:
+            print(meta.read_text(encoding="utf-8", errors="replace"))
+    if metadata_only:
+        summaries = [table_metrics(db, folder.name) for folder in sorted(d["tables"].iterdir(), key=lambda item: item.name.casefold()) if folder.is_dir() and not folder.is_symlink()]
+        print(f"\n{CYAN}{BOLD}Table Metrics ({len(summaries)} table(s)){RESET}")
+        _storage_box("TABLE SUMMARY", ["Table", "Records", "Columns", "Index", "Disk Footprint"],
+                     [[item["table"], str(item["record_count"]), str(item["column_count"]), item["index_status"], _format_bytes(item["disk_bytes"])] for item in summaries])
+        return
+    for folder in sorted(p for p in d["tables"].iterdir() if p.is_dir()):
+        cols, rows, _ = read_table(db, folder.name)
+        print(f"\n{CYAN}{BOLD}Table: {folder.name}{RESET}")
+        matrix = [cols] + rows
+        widths = [max(4, *(len(row[i]) for row in matrix)) for i in range(len(cols))]
+        def fmt(row: list[str]) -> str:
+            return "│ " + " │ ".join(row[i].ljust(widths[i]) for i in range(len(cols))) + " │"
+        print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
+        print(fmt(cols))
+        print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
+        if rows:
+            for row in rows:
+                print(fmt(row))
+        else:
+            print(fmt([""] * len(cols)))
+        print("└" + "┴".join("─" * (w + 2) for w in widths) + "┘")
+
+
+def _csv_names(values: list[str]) -> list[str]:
+    return [piece.strip() for value in values for piece in str(value).split(",") if piece.strip()]
+
+
+def table_create(db: str, names: list[str]) -> None:
+    names = _csv_names(names)
+    if not names:
+        raise ValueError("Usage: create_table <name>")
+    d = ensure_db_layout(db)
+    with file_lock(d["base"] / ".schema.lock"):
+        for name in names:
+            folder = d["tables"] / valid_name(name, "table name")
+            if folder.exists():
+                cprint(f"Error: Table '{name}' already exists.", RED)
+                continue
+            folder.mkdir(parents=True)
+            atomic_write_text(folder / "columns", "id\n", 0o600)
+            (folder / "tables").touch()
+            atomic_write_text(folder / ".index_enabled", "true\n", 0o600)
+            atomic_write_text(folder / ".next_id", "1\n", 0o600)
+            cprint(f"Table '{name}' created successfully.")
+
+
+def table_drop(db: str, names: list[str]) -> None:
+    names = _csv_names(names)
+    if not names:
+        raise ValueError("Usage: drop_table <name>")
+    d = ensure_db_layout(db)
+    with file_lock(d["base"] / ".schema.lock"):
+        for name in names:
+            folder = d["tables"] / valid_name(name, "table name")
+            if not folder.is_dir():
+                cprint(f"Error: Table '{name}' does not exist.", RED)
+                continue
+            with table_lock(folder):
+                shutil.rmtree(folder)
+            cprint(f"Table '{name}' dropped successfully.")
+
+
+def table_rename(db: str, args: list[str]) -> None:
+    if len(args) != 2:
+        raise ValueError("Usage: rename_table <name> <newname>")
+    old, new = args
+    d = ensure_db_layout(db)
+    src = d["tables"] / valid_name(old, "table name")
+    dst = d["tables"] / valid_name(new, "table name")
+    with file_lock(d["base"] / ".schema.lock"):
+        if not src.is_dir(): raise FileNotFoundError(f"Table '{old}' does not exist.")
+        if dst.exists(): raise FileExistsError(f"Table '{new}' already exists.")
+        with table_lock(src):
+            src.rename(dst)
+    cprint(f"Table '{old}' renamed to '{new}' successfully.")
+def column_create(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: create_column <table[,table...]> <column[,column...]>")
+    tables = _csv_names([args[0]])
+    names = _csv_names(args[1:])
+    for table in tables:
+        with edit_table(db, table) as (cols, rows, _):
+            for name in names:
+                valid_name(name, "column name")
+                if name in cols:
+                    cprint(f"Error: Column '{name}' already exists in table '{table}'.", RED)
+                    continue
+                cols.append(name)
+                for row in rows: row.append("")
+                cprint(f"Column '{name}' added to table '{table}'.")
+
+
+def column_drop(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: drop_column <table[,table...]> <column[,column...]>")
+    tables = _csv_names([args[0]])
+    names = _csv_names(args[1:])
+    for table in tables:
+        with edit_table(db, table) as (cols, rows, _):
+            for name in names:
+                if name not in cols: raise ValueError(f"Column '{name}' does not exist in table '{table}'.")
+                if name == "id": raise ValueError("Cannot drop primary id column.")
+                index = cols.index(name)
+                cols.pop(index)
+                for row in rows:
+                    if index < len(row): row.pop(index)
+                cprint(f"Column '{name}' dropped from table '{table}'.")
+
+
+def column_show(db: str, table: str) -> None:
+    for table_name in _csv_names([table]):
+        cols, _, _ = read_table(db, table_name)
+        width = max(15, max((len(c) for c in cols), default=0), len("COLUMNS"))
+        print(f"{CYAN}{BOLD}Columns: {table_name}{RESET}")
+        print("┌" + "─" * (width + 2) + "┐")
+        print("│ " + f"{'COLUMNS':<{width}}" + " │")
+        print("├" + "─" * (width + 2) + "┤")
+        for col in cols: print("│ " + f"{col:<{width}}" + " │")
+        print("└" + "─" * (width + 2) + "┘")
+
+
+def column_rename(db: str, args: list[str]) -> None:
+    if len(args) != 3: raise ValueError("Usage: rename_column <table> <column> <newcolumn>")
+    table, old, new = args
+    valid_name(new, "column name")
+    with edit_table(db, table) as (cols, rows, _):
+        if old not in cols: raise ValueError(f"Column '{old}' does not exist.")
+        if new in cols: raise ValueError(f"Column '{new}' already exists.")
+        cols[cols.index(old)] = new
+    cprint(f"Column '{old}' renamed to '{new}'.")
+
+def _parse_select_options(names: list[str]) -> tuple[list[str], int | None, int, list[tuple[str, str]], str | None, bool]:
+    tables: list[str] = []
+    limit = None
+    offset = 0
+    conditions: list[tuple[str, str]] = []
+    order_by = None
+    descending = False
+    index = 0
+    while index < len(names):
+        item = names[index]
+        if item.startswith("--limit="):
+            limit = _parse_page_integer(item.split("=", 1)[1], "limit", None, 100000)
+        elif item == "--limit":
+            raise ValueError("Use --limit=N.")
+        elif item.startswith("--offset="):
+            offset = _parse_page_integer(item.split("=", 1)[1], "offset", 0, 10**9) or 0
+        elif item == "--offset":
+            raise ValueError("Use --offset=N.")
+        elif item.startswith("--where="):
+            condition = item.split("=", 1)[1]
+            if "=" not in condition: raise ValueError('Each --where condition must use --where="<column>=<value>".')
+            column, value = condition.split("=", 1)
+            if not column: raise ValueError("The --where column cannot be empty.")
+            conditions.append((column, value))
+        elif item == "--where":
+            index += 1
+            if index >= len(names) or "=" not in names[index]: raise ValueError('Use --where="<column>=<value>".')
+            column, value = names[index].split("=", 1)
+            if not column: raise ValueError("The --where column cannot be empty.")
+            conditions.append((column, value))
+        elif item.startswith("--order-by="):
+            order_by = item.split("=", 1)[1]
+        elif item == "--order-by":
+            index += 1
+            if index >= len(names): raise ValueError("Use --order-by=<column>.")
+            order_by = names[index]
+        elif item == "--desc":
+            descending = True
+        elif item.startswith("--"):
+            raise ValueError(f"Unknown select_from option: {item}")
+        else:
+            tables.extend(_csv_names([item]))
+        index += 1
+    return tables, limit, offset, conditions, order_by, descending
+
+
+def _apply_select_filters(cols: list[str], rows: list[list[str]], conditions: list[tuple[str, str]],
+                          order_by: str | None, descending: bool) -> list[list[str]]:
+    indexes: list[tuple[int, str]] = []
+    for column, _ in conditions:
+        if column not in cols: raise ValueError(f"Column '{column}' does not exist in the target table.")
+        indexes.append((cols.index(column), column))
+    for column, expected_value in conditions:
+        idx = cols.index(column)
+        rows = [row for row in rows if (row[idx] if idx < len(row) else "") == expected_value]
+    if order_by:
+        if order_by not in cols: raise ValueError(f"Column '{order_by}' does not exist in the target table.")
+        idx = cols.index(order_by)
+        values = [(row[idx] if idx < len(row) else "") for row in rows]
+        nonempty = [value for value in values if value != ""]
+        numeric = bool(nonempty)
+        parsed: dict[str, decimal.Decimal] = {}
+        if numeric:
+            for value in nonempty:
+                try: parsed[value] = decimal.Decimal(value)
+                except decimal.InvalidOperation:
+                    numeric = False
+                    break
+        if numeric:
+            rows = sorted(rows, key=lambda row: (row[idx] == "" if idx < len(row) else True,
+                                                decimal.Decimal(0) if idx >= len(row) or row[idx] == "" else parsed[row[idx]]),
+                          reverse=False)
+            if descending:
+                nonempty_rows = [row for row in rows if idx < len(row) and row[idx] != ""]
+                empty_rows = [row for row in rows if idx >= len(row) or row[idx] == ""]
+                nonempty_rows.reverse()
+                rows = nonempty_rows + empty_rows
+        else:
+            rows = sorted(rows, key=lambda row: (row[idx] if idx < len(row) else "").casefold(), reverse=descending)
+    return rows
+
+
+def select_tables(db: str, names: list[str]) -> None:
+    filtered, limit, offset, conditions, order_by, descending = _parse_select_options(names)
+    if not filtered:
+        raise ValueError('Usage: select_from <table[,table...]> [--where="<column>=<value>"] [--order-by=<column>] [--desc] [--limit=N] [--offset=N]')
+    for name in filtered:
+        cols, rows, _ = read_table(db, name)
+        total = len(rows)
+        rows = _apply_select_filters(cols, rows, conditions, order_by, descending)
+        matched = len(rows)
+        page = rows[offset:offset + limit] if limit is not None else rows[offset:]
+        sort_text = f", order by {order_by}{' DESC' if descending else ' ASC'}" if order_by else ""
+        print(f"{CYAN}{BOLD}Table: {name} ({len(page)} of {matched} matching record(s), {total} total, offset {offset}{sort_text}){RESET}")
+        for row in page:
+            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
+
+
+def update_rows(db: str, args: list[str]) -> None:
+    if len(args) != 4: raise ValueError('Usage: update <table> <column> "<value>" "<newvalue>"')
+    table, col, old, new = args
+    old = clean_cell_value(old)
+    new = clean_cell_value(new)
+    with edit_table(db, table) as (cols, rows, _):
+        if col not in cols: raise ValueError(f"Column '{col}' does not exist.")
+        idx = cols.index(col)
+        count = 0
+        for row in rows:
+            if row[idx] == old:
+                row[idx] = new
+                count += 1
+    cprint(f"Updated {count} record(s).")
+
+def delete_rows(db: str, args: list[str]) -> None:
+    if len(args) != 1: raise ValueError("Usage: delete_from <table>")
+    table = args[0]
+    with edit_table(db, table) as (cols, rows, _):
+        count = len(rows)
+        rows.clear()
+    cprint(f"All {count} record(s) deleted from table '{table}'.")
+
+def delete_record_rows(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: delete_record <table> <column> <value> OR delete_record <table> <record>")
+    table = args[0]
+    with edit_table(db, table) as (cols, rows, _):
+        if len(args) >= 3 and args[1] in cols:
+            col, target = args[1], " ".join(args[2:])
+            idx = cols.index(col)
+            remaining = [row for row in rows if row[idx] != target]
+            removed = len(rows) - len(remaining)
+            if not removed: raise FileNotFoundError(f"Record not found in column '{col}'.")
+        else:
+            target = " ".join(args[1:])
+            remaining = [row for row in rows if " ".join(row) != target and json.dumps(row, ensure_ascii=False) != target]
+            removed = len(rows) - len(remaining)
+            if not removed: raise FileNotFoundError(f"Record '{target}' not found.")
+        rows[:] = remaining
+    cprint(f"{removed} record(s) deleted from table '{table}'.")
+
+def api_permissions_command(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    path = d["api"] / "public" / "permissions.cfg"
+    defaults = {"show_tables": "false", "dump_db": "false", "select_from": "false", "insert_into": "false",
+                "create_table": "false", "drop_table": "false", "delete_from": "false", "delete_record": "false",
+                "create_column": "false", "drop_column": "false", "show_columns": "false", "rename_column": "false",
+                "update": "false", "rename_table": "false", "show_columns": "false", "search": "false", "index": "false",
+                "import": "false", "export": "false", "backup": "false", "backups": "false", "backup_restore": "false",
+                "backup_delete": "false", "backup_schedule": "false", "backup_configs": "false", "api_status": "false",
+                "api_start": "false", "api_stop": "false", "api_delete": "false", "api_setup": "false", "api_edit": "false",
+                "api_permissions": "false", "api_key": "false", "webhook_setup": "false",
+                "webhook_status": "false", "webhook_start": "false", "webhook_stop": "false", "webhook_delete": "false",
+                "webhook_configs": "false", "webhook_test": "false", "webhook_edit": "false", "webhook_events": "false",
+                "webhook_secret": "false", "system_process": "false", "describe": "false", "webhook_list": "false"}
+    current = defaults.copy(); current.update(read_kv(path))
+    if not args:
+        print(f"{CYAN}{BOLD}Public API Permissions for '{db}':{RESET}")
+        for key, val in current.items(): print(f"  - {CYAN}{key}{RESET}: {YELLOW}{val}{RESET}")
+        return
+    if len(args) != 2: raise ValueError("Usage: api_permissions <permission> <true|false>")
+    name, value = args
+    if name not in defaults: raise ValueError(f"Permission '{name}' does not exist.")
+    current[name] = parse_bool(value)
+    write_kv(path, current, 0o600)
+    cprint(f"Permission '{name}' updated successfully to '{value}'.")
+
+
+_ADDON_READ_COMMANDS = {"describe", "dump_db", "show_tables", "show_columns", "select_from", "search"}
+_ADDON_WRITE_COMMANDS = {"insert_into", "update", "delete_from", "delete_record", "create_table", "drop_table",
+                        "rename_table", "create_column", "drop_column", "rename_column"}
+
+
+def _addon_id(value: str) -> str:
+    value = str(value).strip()
+    if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", value):
+        raise ValueError("Addon names must use lowercase letters, numbers, and single hyphens, and start with a letter.")
+    return value
+
+
+def _ensure_addon_root() -> None:
+    if ADDON_ROOT.is_symlink():
+        raise RuntimeError("The addon directory must not be a symbolic link.")
+    ADDON_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ADDON_ROOT, 0o700)
+
+
+def _addon_dir(addon_id: str) -> pathlib.Path:
+    return ADDON_ROOT / _addon_id(addon_id)
+
+
+def _addon_package_path(addon_id: str) -> pathlib.Path:
+    return _addon_dir(addon_id) / f"{_addon_id(addon_id)}.cdbm-addon"
+
+
+def _addon_worker_pid_path(addon_id: str) -> pathlib.Path:
+    return _addon_dir(addon_id) / "worker.pid"
+
+
+def _addon_registry_read() -> dict[str, Any]:
+    _ensure_addon_root()
+    if ADDON_REGISTRY.is_symlink():
+        raise RuntimeError("The addon registry must not be a symbolic link.")
+    if not ADDON_REGISTRY.exists():
+        return {"format": CDBM_ADDON_FORMAT, "format_version": 1, "addons": {}}
+    try:
+        data = json.loads(ADDON_REGISTRY.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"The addon registry is unreadable: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("addons"), dict):
+        raise RuntimeError("The addon registry has an invalid structure.")
+    return data
+
+
+def _addon_registry_write(registry: dict[str, Any]) -> None:
+    _ensure_addon_root()
+    atomic_write_json(ADDON_REGISTRY, registry, 0o600)
+    os.chmod(ADDON_REGISTRY, 0o600)
+
+
+def _addon_semver(value: Any, field: str) -> tuple[int, int, int]:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
+        raise ValueError(f"Addon field '{field}' must be a semantic version in MAJOR.MINOR.PATCH form.")
+    return tuple(int(part) for part in value.split("."))
+
+
+def _addon_canonical_bytes(core: dict[str, Any]) -> bytes:
+    return json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _addon_validate_package(raw: bytes) -> tuple[dict[str, Any], str]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > _ADDON_MAX_PACKAGE_BYTES:
+        raise ValueError("Addon package is empty or exceeds the 2 MiB package limit.")
+    try:
+        package = json.loads(bytes(raw).decode("utf-8", errors="strict"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Addon package must be valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(package, dict):
+        raise ValueError("Addon package root must be a JSON object.")
+    required = {"format", "format_version", "addon_id", "name", "version", "min_cdbm_version",
+                "description", "permissions", "entrypoint", "payload_b64", "checksum_sha256"}
+    missing = required - set(package)
+    unknown = set(package) - required
+    if missing:
+        raise ValueError("Addon package is missing required fields: " + ", ".join(sorted(missing)))
+    if unknown:
+        raise ValueError("Addon package contains unsupported fields: " + ", ".join(sorted(unknown)))
+    if package.get("format") != CDBM_ADDON_FORMAT or type(package.get("format_version")) is not int or package["format_version"] != CDBM_ADDON_FORMAT_VERSION:
+        raise ValueError("Unsupported addon package format or format_version.")
+    addon_id = _addon_id(package.get("addon_id", ""))
+    if not isinstance(package.get("name"), str) or not package["name"].strip() or len(package["name"]) > 120:
+        raise ValueError("Addon field 'name' must be a non-empty string of at most 120 characters.")
+    if not isinstance(package.get("description"), str) or len(package["description"]) > 500:
+        raise ValueError("Addon field 'description' must be a string of at most 500 characters.")
+    version = _addon_semver(package.get("version"), "version")
+    minimum = _addon_semver(package.get("min_cdbm_version"), "min_cdbm_version")
+    current = _addon_semver(APP_VERSION, "APP_VERSION")
+    permissions = package.get("permissions")
+    if not isinstance(permissions, list) or any(not isinstance(item, str) for item in permissions):
+        raise ValueError("Addon field 'permissions' must be an array of permission strings.")
+    if len(permissions) != len(set(permissions)):
+        raise ValueError("Addon permissions must not contain duplicates.")
+    unknown_permissions = set(permissions) - CDBM_ADDON_PERMISSIONS
+    if unknown_permissions:
+        raise ValueError("Addon declares unsupported permissions: " + ", ".join(sorted(unknown_permissions)))
+    if not (set(permissions) & {"webhook.transform", "bot.worker"}):
+        raise ValueError("Addon must declare at least one runtime capability: webhook.transform or bot.worker.")
+    entrypoint = package.get("entrypoint")
+    if not isinstance(entrypoint, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", entrypoint):
+        raise ValueError("Addon field 'entrypoint' must be a valid Python function name.")
+    payload_b64 = package.get("payload_b64")
+    if not isinstance(payload_b64, str) or len(payload_b64) > ((_ADDON_MAX_PAYLOAD_BYTES + 2) // 3) * 4 + 8:
+        raise ValueError("Addon field 'payload_b64' is invalid or too large.")
+    try:
+        payload_bytes = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+        source = payload_bytes.decode("utf-8", errors="strict")
+    except (UnicodeError, ValueError, base64.binascii.Error) as exc:
+        raise ValueError("Addon payload_b64 must contain strict Base64-encoded UTF-8 Python source.") from exc
+    if not payload_bytes or len(payload_bytes) > _ADDON_MAX_PAYLOAD_BYTES:
+        raise ValueError("Addon Python payload is empty or exceeds the 1 MiB source limit.")
+    try:
+        tree = ast.parse(source, filename=f"{addon_id}.py", mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Addon Python syntax validation failed at line {exc.lineno}: {exc.msg}") from exc
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == entrypoint]
+    if len(functions) != 1:
+        raise ValueError(f"Addon entrypoint '{entrypoint}' must be defined exactly once as a top-level function.")
+    fn = functions[0]
+    if len(fn.args.args) != 2 or [arg.arg for arg in fn.args.args] != ["context", "payload"] or len(fn.args.defaults) != 1 or not isinstance(fn.args.defaults[0], ast.Constant) or fn.args.defaults[0].value is not None:
+        raise ValueError(f"Addon entrypoint '{entrypoint}' must use the signature def {entrypoint}(context, payload=None):.")
+    core = {key: value for key, value in package.items() if key != "checksum_sha256"}
+    expected = hashlib.sha256(_addon_canonical_bytes(core)).hexdigest()
+    supplied = package.get("checksum_sha256")
+    if not isinstance(supplied, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied) or not hmac.compare_digest(expected, supplied):
+        raise ValueError("Addon SHA-256 checksum verification failed.")
+    normalized = dict(package)
+    normalized["addon_id"] = addon_id
+    normalized["permissions"] = list(permissions)
+    normalized["version_tuple"] = version
+    normalized["minimum_tuple"] = minimum
+    return normalized, source
+
+
+def _addon_package_metadata(package: dict[str, Any]) -> dict[str, Any]:
+    return {key: package[key] for key in ("addon_id", "name", "version", "min_cdbm_version", "description", "permissions", "entrypoint", "checksum_sha256")}
+
+
+def _addon_read_package(path: pathlib.Path) -> tuple[dict[str, Any], str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Addon package must be a regular, non-symlink file.")
+    try:
+        size = path.stat().st_size
+        if size > _ADDON_MAX_PACKAGE_BYTES:
+            raise ValueError("Addon package exceeds the 2 MiB package limit.")
+        return _addon_validate_package(path.read_bytes())
+    except OSError as exc:
+        raise ValueError(f"Unable to read addon package: {exc}") from exc
+
+
+def _addon_audit(event: str, data: dict[str, Any] | None = None, database: str | None = None) -> None:
+    if event not in WEBHOOK_EVENT_CATALOG:
+        return
+    targets: list[str] = []
+    if database and database != "none":
+        with contextlib.suppress(Exception):
+            target = valid_name(database, "database name")
+            if (DB_ROOT / target / f"{target}.db").is_file(): targets = [target]
+    if not targets and DB_ROOT.is_dir() and not DB_ROOT.is_symlink():
+        for path in DB_ROOT.iterdir():
+            if path.is_dir() and not path.is_symlink() and (path / f"{path.name}.db").is_file():
+                with contextlib.suppress(Exception):
+                    targets.append(valid_name(path.name, "database name"))
+    for target in targets:
+        with contextlib.suppress(Exception):
+            emit_webhook_event(target, event, data or {})
+
+
+def _addon_integrity(path: pathlib.Path, expected_id: str | None = None) -> tuple[dict[str, Any], str]:
+    package, source = _addon_read_package(path)
+    if expected_id and package["addon_id"] != expected_id:
+        raise ValueError("Addon package identifier does not match the requested addon name.")
+    return package, source
+
+
+def _addon_install_bytes(raw: bytes, source_label: str, database: str | None = None,
+                         discovered_source: pathlib.Path | None = None) -> str:
+    package, _source = _addon_validate_package(raw)
+    if package["minimum_tuple"] > _addon_semver(APP_VERSION, "APP_VERSION"):
+        raise ValueError(f"Addon requires Custom DB Manager {package['min_cdbm_version']} or later; current engine is {APP_VERSION}.")
+    addon_id = package["addon_id"]
+    registry = _addon_registry_read()
+    entries = registry["addons"]
+    existing = entries.get(addon_id, {}) if isinstance(entries.get(addon_id, {}), dict) else {}
+    old_version = existing.get("version")
+    if old_version:
+        old_tuple = _addon_semver(old_version, "installed version")
+        if package["version_tuple"] < old_tuple:
+            raise ValueError(f"Refusing to downgrade addon '{addon_id}' from {old_version} to {package['version']}.")
+        if package["version_tuple"] == old_tuple and existing.get("checksum_sha256") != package["checksum_sha256"]:
+            raise ValueError(f"Addon '{addon_id}' already has version {old_version} with a different checksum; use a new semantic version.")
+        if package["version_tuple"] == old_tuple and existing.get("checksum_sha256") == package["checksum_sha256"]:
+            return addon_id
+    state_dir = _addon_dir(addon_id)
+    if state_dir.is_symlink():
+        raise RuntimeError(f"Addon state directory is a symbolic link: {state_dir}")
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    worker_was_active = process_alive(_addon_worker_pid_path(addon_id))
+    if worker_was_active:
+        stop_pid_file(_addon_worker_pid_path(addon_id))
+    package_path = _addon_package_path(addon_id)
+    atomic_write_text(package_path, json.dumps({key: value for key, value in package.items() if not key.endswith("_tuple")}, ensure_ascii=False, indent=2) + "\n", 0o600)
+    os.chmod(package_path, 0o600)
+    preserved_enabled = bool(existing.get("enabled", False))
+    entry = {
+        **_addon_package_metadata(package),
+        "enabled": preserved_enabled,
+        "installed_at": existing.get("installed_at") or dt.datetime.now(dt.timezone.utc).isoformat(),
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source": source_label,
+        "package_path": str(package_path.relative_to(ADDON_ROOT)),
+    }
+    if discovered_source:
+        try: entry["discovered_source"] = str(discovered_source.resolve().relative_to(ADDON_ROOT.resolve()))
+        except ValueError: pass
+    elif existing.get("discovered_source"):
+        entry["discovered_source"] = existing["discovered_source"]
+    entries[addon_id] = entry
+    _addon_registry_write(registry)
+    if worker_was_active and preserved_enabled and "bot.worker" in package["permissions"]:
+        with contextlib.suppress(Exception): addon_start(addon_id, database=database, emit_event=False)
+    _addon_audit("addon.installed", {"addon_id": addon_id, "version": package["version"], "source": source_label}, database)
+    return addon_id
+
+
+def _addon_fetch_https(url: str, max_bytes: int = _ADDON_MAX_PACKAGE_BYTES) -> bytes:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Addon URLs must use HTTPS and must not contain embedded credentials.")
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json, application/json", "User-Agent": f"CustomDB-Manager/{APP_VERSION}"})
+    context = ssl.create_default_context()
+    with urllib.request.urlopen(request, timeout=30, context=context) as response:
+        final = urllib.parse.urlsplit(response.geturl())
+        if final.scheme != "https":
+            raise ValueError("Addon downloads must not redirect to non-HTTPS URLs.")
+        data = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Remote addon response exceeds the configured size limit.")
+    return data
+
+
+def addon_install(source: str, database: str | None = None) -> None:
+    source = str(source).strip()
+    if not source:
+        raise ValueError("Usage: addon_install <name|path|url>")
+    if source.startswith("https://"):
+        raw = _addon_fetch_https(source)
+        addon_id = _addon_install_bytes(raw, f"https:{urllib.parse.urlsplit(source).hostname}", database)
+    elif "/" not in source and "\\" not in source and not source.endswith(".cdbm-addon"):
+        short_name = _addon_id(source)
+        url = f"{CDBM_ADDON_RAW_ROOT}/{short_name}/{short_name}.cdbm-addon"
+        raw = _addon_fetch_https(url)
+        addon_id = _addon_install_bytes(raw, "official-github-catalog", database)
+        if addon_id != short_name:
+            raise ValueError("The official package identifier does not match the requested addon name.")
+    else:
+        path = pathlib.Path(source).expanduser()
+        if not path.is_absolute(): path = pathlib.Path.cwd() / path
+        raw = path.read_bytes()
+        addon_id = _addon_install_bytes(raw, "local-file", database)
+    cprint(f"Addon '{addon_id}' installed successfully. It remains disabled until 'addon_enable {addon_id}' is run.")
+
+
+def addon_discover() -> None:
+    _ensure_addon_root()
+    registry = _addon_registry_read()
+    entries = registry["addons"]
+    candidates: list[pathlib.Path] = []
+    for current, dirs_list, files in os.walk(ADDON_ROOT, followlinks=False):
+        current_path = pathlib.Path(current)
+        dirs_list[:] = [name for name in dirs_list if not (current_path / name).is_symlink() and name not in {"__pycache__"}]
+        for name in files:
+            path = current_path / name
+            if name.endswith(".cdbm-addon") and not path.is_symlink(): candidates.append(path)
+    candidates.sort(key=lambda path: (len(path.relative_to(ADDON_ROOT).parts), str(path).casefold()))
+    seen: set[str] = set()
+    for source_path in candidates:
+        try:
+            package, _source = _addon_read_package(source_path)
+            addon_id = package["addon_id"]
+            if addon_id in seen: continue
+            seen.add(addon_id)
+            if source_path.resolve() == _addon_package_path(addon_id).resolve():
+                registry = _addon_registry_read()
+                existing = registry["addons"].get(addon_id)
+                if existing and existing.get("checksum_sha256") == package["checksum_sha256"]:
+                    continue
+                if existing and _addon_semver(existing.get("version", "0.0.0"), "installed version") >= package["version_tuple"]:
+                    continue
+                _addon_install_bytes(source_path.read_bytes(), "drop-in", discovered_source=source_path)
+            else:
+                registry = _addon_registry_read()
+                existing = registry["addons"].get(addon_id)
+                if existing and _addon_semver(existing.get("version", "0.0.0"), "installed version") >= package["version_tuple"]:
+                    continue
+                _addon_install_bytes(source_path.read_bytes(), "drop-in", discovered_source=source_path)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                log_path = ADDON_ROOT / "discovery.log"
+                fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                try: os.write(fd, (f"{dt.datetime.now(dt.timezone.utc).isoformat()} {source_path.name}: {exc}\n").encode("utf-8", errors="replace"))
+                finally: os.close(fd)
+
+
+def _addon_state_entry(addon_id: str) -> dict[str, Any]:
+    addon_id = _addon_id(addon_id)
+    registry = _addon_registry_read()
+    entry = registry["addons"].get(addon_id)
+    if not isinstance(entry, dict):
+        raise FileNotFoundError(f"Addon '{addon_id}' is not registered. Use 'addon_install' or drop a .cdbm-addon package into db_manage/addons/.")
+    return entry
+
+
+def addon_list(args: list[str]) -> None:
+    available = "--available" in args
+    as_json = "--json" in args
+    unknown = [item for item in args if item not in {"--available", "--json"}]
+    if unknown: raise ValueError("Usage: addon_list [--available] [--json]")
+    registry = _addon_registry_read()
+    installed = []
+    for addon_id, entry in sorted(registry["addons"].items()):
+        worker = process_alive(_addon_worker_pid_path(addon_id))
+        installed.append({"addon_id": addon_id, "name": entry.get("name", addon_id), "version": entry.get("version", ""),
+                          "enabled": bool(entry.get("enabled", False)), "status": "enabled" if entry.get("enabled") else "disabled",
+                          "permissions": entry.get("permissions", []), "worker_state": "running" if worker else "stopped",
+                          "min_cdbm_version": entry.get("min_cdbm_version", ""), "checksum_sha256": entry.get("checksum_sha256", "")})
+    result: dict[str, Any] = {"status": "success", "engine_version": APP_VERSION, "installed": installed}
+    if available:
+        try:
+            result["available"] = _addon_catalog_available(registry)
+        except Exception as exc:
+            result["available"] = []
+            result["catalog_error"] = str(exc)
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    print(f"{BOLD}{CYAN}Installed Addons{RESET}")
+    if not installed: print("  (No addons registered)")
+    for item in installed:
+        perms = ", ".join(item["permissions"]) or "none"
+        print(f"  - {item['addon_id']} ({item['version']}) — {item['status']}; worker: {item['worker_state']}; permissions: {perms}")
+    if available:
+        print(f"\n{BOLD}{CYAN}Official GitHub Addon Catalog{RESET}")
+        for item in result.get("available", []):
+            compatible = "compatible" if item.get("compatible") else "incompatible"
+            update = "; update available" if item.get("update_available") else ""
+            print(f"  - {item['addon_id']} ({item['version']}) — {compatible}{update}")
+        if result.get("catalog_error"):
+            print(f"  Catalog unavailable: {result['catalog_error']}")
+
+
+def _github_contents_json(url: str) -> Any:
+    data = _addon_fetch_https(url, max_bytes=8 * 1024 * 1024)
+    try: return json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc: raise ValueError(f"Invalid GitHub Contents API response: {exc}") from exc
+
+
+def _addon_catalog_available(registry: dict[str, Any]) -> list[dict[str, Any]]:
+    root_items = _github_contents_json(CDBM_ADDON_CATALOG_API)
+    if not isinstance(root_items, list):
+        raise ValueError("GitHub addon catalog root did not return a directory listing.")
+    current_version = _addon_semver(APP_VERSION, "APP_VERSION")
+    result: list[dict[str, Any]] = []
+    for directory in root_items:
+        if not isinstance(directory, dict) or directory.get("type") != "dir":
+            continue
+        try:
+            addon_id = _addon_id(directory.get("name", ""))
+        except ValueError:
+            continue
+        listing_url = directory.get("url")
+        if not isinstance(listing_url, str) or not listing_url.startswith("https://api.github.com/"):
+            continue
+        listing = _github_contents_json(listing_url)
+        if not isinstance(listing, list):
+            continue
+        manifest_item = next((item for item in listing if isinstance(item, dict)
+                              and item.get("name") == "catalog.json" and item.get("type") == "file"), None)
+        package_item = next((item for item in listing if isinstance(item, dict)
+                             and item.get("name") == f"{addon_id}.cdbm-addon" and item.get("type") == "file"), None)
+        if not manifest_item or not package_item:
+            continue
+        content_url = manifest_item.get("url")
+        if not isinstance(content_url, str) or not content_url.startswith("https://api.github.com/"):
+            continue
+        response = _github_contents_json(content_url)
+        if not isinstance(response, dict) or response.get("encoding") != "base64" or not isinstance(response.get("content"), str):
+            raise ValueError(f"GitHub did not return inline catalog metadata for '{addon_id}'.")
+        try:
+            manifest_raw = base64.b64decode(response["content"], validate=False)
+            manifest = json.loads(manifest_raw.decode("utf-8", errors="strict"))
+        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Catalog metadata for '{addon_id}' is not valid UTF-8 JSON.") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Catalog metadata for '{addon_id}' must be a JSON object.")
+        required = {"format", "format_version", "addon_id", "name", "version", "min_cdbm_version",
+                    "description", "permissions", "checksum_sha256", "package_file"}
+        if set(manifest) != required:
+            raise ValueError(f"Catalog metadata for '{addon_id}' has missing or unsupported fields.")
+        if manifest["format"] != "custom-db-manager-addon-catalog" or type(manifest["format_version"]) is not int or manifest["format_version"] != 1:
+            raise ValueError(f"Catalog metadata for '{addon_id}' has an unsupported format.")
+        if manifest["addon_id"] != addon_id or manifest["package_file"] != f"{addon_id}.cdbm-addon":
+            raise ValueError(f"Catalog metadata for '{addon_id}' contains a mismatched package identity.")
+        version = _addon_semver(manifest["version"], "catalog version")
+        minimum = _addon_semver(manifest["min_cdbm_version"], "catalog min_cdbm_version")
+        permissions = manifest["permissions"]
+        if (not isinstance(permissions, list) or any(not isinstance(item, str) for item in permissions)
+                or len(permissions) != len(set(permissions)) or set(permissions) - CDBM_ADDON_PERMISSIONS):
+            raise ValueError(f"Catalog metadata for '{addon_id}' declares invalid permissions.")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(manifest["checksum_sha256"])):
+            raise ValueError(f"Catalog metadata for '{addon_id}' has an invalid SHA-256 checksum.")
+        if not isinstance(manifest["name"], str) or not manifest["name"].strip() or not isinstance(manifest["description"], str):
+            raise ValueError(f"Catalog metadata for '{addon_id}' has invalid descriptive fields.")
+        local = registry["addons"].get(addon_id, {})
+        local_version = local.get("version", "") if isinstance(local, dict) else ""
+        update_available = False
+        if local_version:
+            update_available = _addon_semver(local_version, "installed version") < version
+        result.append({"addon_id": addon_id, "name": manifest["name"], "version": manifest["version"],
+                       "min_cdbm_version": manifest["min_cdbm_version"], "description": manifest["description"],
+                       "permissions": permissions, "checksum_sha256": manifest["checksum_sha256"],
+                       "compatible": minimum <= current_version, "installed_version": local_version,
+                       "update_available": update_available, "installed": bool(local_version)})
+    return result
+
+
+def addon_status(addon_id: str) -> None:
+    addon_id = _addon_id(addon_id)
+    entry = _addon_state_entry(addon_id)
+    path = ADDON_ROOT / str(entry.get("package_path", f"{addon_id}/{addon_id}.cdbm-addon"))
+    integrity = "verified"
+    integrity_error = ""
+    try:
+        package, _source = _addon_integrity(path, addon_id)
+        if package["checksum_sha256"] != entry.get("checksum_sha256"):
+            raise ValueError("Registry checksum does not match the package checksum.")
+    except Exception as exc:
+        integrity = "failed"
+        integrity_error = str(exc)
+    config_path = _addon_dir(addon_id) / "config.json"
+    config = _read_json_object(config_path) if config_path.is_file() else {}
+    worker_path = _addon_worker_pid_path(addon_id)
+    worker_running = process_alive(worker_path)
+    status = {"addon_id": addon_id, "name": entry.get("name"), "version": entry.get("version"),
+              "min_cdbm_version": entry.get("min_cdbm_version"), "description": entry.get("description"),
+              "status": "enabled" if entry.get("enabled") else "disabled", "permissions": entry.get("permissions", []),
+              "entrypoint": entry.get("entrypoint"), "checksum_sha256": entry.get("checksum_sha256"),
+              "integrity": integrity, "integrity_error": integrity_error,
+              "worker_state": "running" if worker_running else "stopped", "worker_pid": pid_value(worker_path) if worker_running else None,
+              "configuration": config, "source": entry.get("source"), "installed_at": entry.get("installed_at"), "updated_at": entry.get("updated_at")}
+    print(f"{BOLD}{CYAN}Addon: {addon_id}{RESET}")
+    for key, value in status.items(): print(f"  {key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value}")
+
+
+def _addon_set_enabled(addon_id: str, enabled: bool, database: str | None = None) -> None:
+    addon_id = _addon_id(addon_id)
+    registry = _addon_registry_read()
+    entry = registry["addons"].get(addon_id)
+    if not isinstance(entry, dict): raise FileNotFoundError(f"Addon '{addon_id}' is not registered.")
+    if enabled:
+        path = ADDON_ROOT / str(entry.get("package_path", f"{addon_id}/{addon_id}.cdbm-addon"))
+        package, _source = _addon_integrity(path, addon_id)
+        if package["checksum_sha256"] != entry.get("checksum_sha256"):
+            raise ValueError("Addon integrity does not match the registry; reinstall the addon before enabling it.")
+    if not enabled:
+        stop_pid_file(_addon_worker_pid_path(addon_id))
+    entry["enabled"] = enabled
+    entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    _addon_registry_write(registry)
+    _addon_audit("addon.enabled" if enabled else "addon.disabled", {"addon_id": addon_id}, database)
+    cprint(f"Addon '{addon_id}' {'enabled' if enabled else 'disabled'} successfully.")
+
+
+def _addon_master_key() -> pathlib.Path:
+    _ensure_addon_root()
+    path = ADDON_ROOT / ".addon_secrets_master.key"
+    if path.is_symlink(): raise RuntimeError("Addon secret master key must not be a symbolic link.")
+    if not path.exists():
+        payload = base64.urlsafe_b64encode(os.urandom(48)) + b"\n"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload); stream.flush(); os.fsync(stream.fileno())
+    if not path.is_file() or not path.read_bytes().strip(): raise RuntimeError("Addon secret master key is unavailable or empty.")
+    os.chmod(path, 0o600)
+    return path
+
+
+def _addon_crypt(payload: bytes, decrypt: bool = False) -> bytes:
+    command = ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-a", "-A", "-pass", f"file:{_addon_master_key()}"]
+    if decrypt: command.insert(2, "-d")
+    try: result = subprocess.run(command, input=payload, capture_output=True, check=False)
+    except FileNotFoundError as exc: raise RuntimeError("OpenSSL is required for addon secret encryption.") from exc
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError("Addon secret encryption/decryption failed" + (f": {message}" if message else "."))
+    return result.stdout
+
+
+def _addon_secret_store_path(addon_id: str) -> pathlib.Path:
+    return _addon_dir(_addon_id(addon_id)) / "secrets.enc"
+
+
+def _addon_secret_records(addon_id: str) -> dict[str, str]:
+    path = _addon_secret_store_path(addon_id)
+    if not path.exists(): return {}
+    if path.is_symlink() or not path.is_file(): raise RuntimeError("Addon secret store must be a regular, non-symlink file.")
+    raw = path.read_bytes()
+    if not raw.startswith(_ADDON_SECRET_PREFIX): raise RuntimeError("Addon secret store has an unsupported encryption header.")
+    decrypted = _addon_crypt(raw[len(_ADDON_SECRET_PREFIX):].strip(), decrypt=True)
+    value = json.loads(decrypted.decode("utf-8", errors="strict"))
+    if not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()):
+        raise RuntimeError("Addon secret store is corrupt.")
+    return value
+
+
+def _addon_secret_write(addon_id: str, records: dict[str, str]) -> None:
+    directory = _addon_dir(_addon_id(addon_id))
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    clear = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encrypted = _ADDON_SECRET_PREFIX + _addon_crypt(clear) + b"\n"
+    atomic_write_bytes(_addon_secret_store_path(addon_id), encrypted, 0o600)
+    os.chmod(_addon_secret_store_path(addon_id), 0o600)
+
+
+def addon_secret_command(addon_id: str, action: str, key: str | None = None,
+                         secret_value: str | None = None, database: str | None = None) -> None:
+    addon_id = _addon_id(addon_id)
+    _addon_state_entry(addon_id)
+    action = str(action).lower()
+    if action not in {"add", "remove", "list"}: raise ValueError("Usage: addon_secret <name> <add|remove|list> [key]")
+    records = _addon_secret_records(addon_id)
+    if action == "list":
+        if key: raise ValueError("Usage: addon_secret <name> list")
+        print(f"{BOLD}{CYAN}Encrypted secrets for '{addon_id}'{RESET}")
+        if not records: print("  (No addon secrets stored)")
+        for item, value in sorted(records.items()):
+            fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            print(f"  - {item}: sha256:{fingerprint}")
+        return
+    if not key or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key):
+        raise ValueError("Addon secret keys must start with a letter and use up to 64 letters, numbers, '.', '_' or '-'.")
+    if action == "add":
+        value = secret_value if secret_value is not None else getpass.getpass(f"Secret value for '{key}': ")
+        if not value: raise ValueError("Addon secret value cannot be empty.")
+        if len(value.encode("utf-8")) > 4096: raise ValueError("Addon secret value exceeds 4096 UTF-8 bytes.")
+        records[key] = value
+        _addon_secret_write(addon_id, records)
+        _addon_audit("addon.secret_added", {"addon_id": addon_id, "key_id": key}, database)
+        cprint(f"Addon secret '{key}' stored successfully.")
+    else:
+        if key not in records: raise FileNotFoundError(f"Addon secret '{key}' does not exist.")
+        del records[key]
+        _addon_secret_write(addon_id, records)
+        _addon_audit("addon.secret_removed", {"addon_id": addon_id, "key_id": key}, database)
+        cprint(f"Addon secret '{key}' removed successfully.")
+
+
+def _addon_secret_get(addon_id: str, key: str, permissions: set[str]) -> str:
+    if "secrets.read" not in permissions: raise PermissionError("Addon did not declare the secrets.read permission.")
+    records = _addon_secret_records(addon_id)
+    if key not in records: raise KeyError(f"Addon secret '{key}' does not exist.")
+    return records[key]
+
+
+def addon_configs(addon_id: str, args: list[str], database: str | None = None) -> None:
+    addon_id = _addon_id(addon_id)
+    _addon_state_entry(addon_id)
+    if len(args) > 2: raise ValueError("Usage: addon_configs <name> [key] [value]")
+    path = _addon_dir(addon_id) / "config.json"
+    if path.is_symlink(): raise RuntimeError("Addon configuration must not be a symbolic link.")
+    config = _read_json_object(path) if path.is_file() else {}
+    if not args:
+        print(json.dumps(config, ensure_ascii=False, indent=2))
+        return
+    key = args[0]
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key): raise ValueError("Invalid addon configuration key.")
+    if len(args) == 1:
+        print(json.dumps({key: config.get(key)}, ensure_ascii=False, indent=2))
+        return
+    try: value = json.loads(args[1])
+    except json.JSONDecodeError: value = args[1]
+    config[key] = value
+    atomic_write_json(path, config, 0o600)
+    os.chmod(path, 0o600)
+    _addon_audit("addon.config_updated", {"addon_id": addon_id, "key": key}, database)
+    cprint(f"Configuration key '{key}' updated for addon '{addon_id}'.")
+
+
+def _addon_context(addon_id: str, permissions: set[str], config: dict[str, Any],
+                   stop_event: threading.Event | None = None, database: str | None = None,
+                   destination: dict[str, Any] | None = None) -> dict[str, Any]:
+    context: dict[str, Any] = {
+        "addon_id": addon_id, "engine_version": APP_VERSION, "permissions": sorted(permissions),
+        "config": config, "database": database, "destination": destination or {},
+        "get_secret": lambda key: _addon_secret_get(addon_id, str(key), permissions),
+        "execute": lambda target_db, command, args: _addon_execute_command(permissions, str(target_db), str(command), args),
+    }
+    if stop_event is not None:
+        context.update({
+            "should_stop": lambda: stop_event.is_set(),
+            "wait": lambda seconds=1.0: stop_event.wait(max(0.0, min(float(seconds), 60.0))),
+            "poll_events": lambda timeout=1.0, limit=100: _addon_poll_events(addon_id, timeout, limit, stop_event),
+        })
+    return context
+
+
+def _addon_execute_command(permissions: set[str], database: str, command: str, args: Any) -> str:
+    database = valid_name(database, "database name")
+    if not (DB_ROOT / database / f"{database}.db").is_file(): raise FileNotFoundError(f"Database '{database}' does not exist.")
+    if not isinstance(args, (list, tuple)) or any(not isinstance(item, str) for item in args):
+        raise ValueError("Addon command arguments must be a list of strings.")
+    command = command.strip()
+    required = None
+    if command in _ADDON_READ_COMMANDS:
+        required = "database.read"
+    elif command in _ADDON_WRITE_COMMANDS:
+        required = "database.write"
+    elif command == "index" and len(args) == 2 and args[1].lower() == "status":
+        required = "database.read"
+    elif command == "index" and len(args) == 2 and args[1].lower() in {"on", "off", "rebuild"}:
+        required = "database.write"
+    if not required:
+        raise PermissionError(f"Addon database command '{command}' is outside the runtime allow-list.")
+    if required not in permissions:
+        raise PermissionError(f"Addon did not declare the {required} permission.")
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        result = dispatch(database, command, shlex.join(list(args)))
+    if result != 0: raise RuntimeError(output.getvalue().strip() or f"Addon command '{command}' failed.")
+    return output.getvalue()
+
+
+def _addon_event_queue_path(addon_id: str) -> pathlib.Path:
+    return _addon_dir(addon_id) / "events.jsonl"
+
+
+def _addon_event_matches(selectors: Any, event: str) -> bool:
+    if not isinstance(selectors, list): selectors = _ADDON_DEFAULT_EVENTS
+    if not selectors: return False
+    for selector in selectors:
+        if not isinstance(selector, str): continue
+        if selector == "*" or selector == event or (selector.endswith(".*") and event.startswith(selector[:-1])):
+            return True
+    return False
+
+
+def _addon_enqueue_worker_event(database: str, event: str, payload: dict[str, Any]) -> None:
+    try:
+        registry = _addon_registry_read()
+        for addon_id, entry in registry["addons"].items():
+            if not isinstance(entry, dict) or not entry.get("enabled") or "bot.worker" not in entry.get("permissions", []):
+                continue
+            if not _addon_event_matches((_read_json_object(_addon_dir(addon_id) / "config.json").get("events", _ADDON_DEFAULT_EVENTS)), event):
+                continue
+            queue = _addon_event_queue_path(addon_id)
+            lock = queue.with_suffix(".lock")
+            with file_lock(lock):
+                queue.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                existing = queue.read_bytes() if queue.exists() and not queue.is_symlink() else b""
+                line = json.dumps({"event": event, "database": database, "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                                   "data": payload.get("data", {})}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+                combined = existing + line
+                if len(combined) > 2 * 1024 * 1024:
+                    combined = b"\n".join(combined.splitlines()[-5000:]) + b"\n"
+                atomic_write_bytes(queue, combined, 0o600)
+    except Exception:
+        return
+
+
+def _addon_poll_events(addon_id: str, timeout: float = 1.0, limit: int = 100,
+                       stop_event: threading.Event | None = None) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + max(0.0, min(float(timeout), 60.0))
+    queue = _addon_event_queue_path(addon_id)
+    while True:
+        try:
+            with file_lock(queue.with_suffix(".lock")):
+                raw_lines = queue.read_bytes().splitlines() if queue.exists() and not queue.is_symlink() else []
+                batch, remaining = raw_lines[:max(1, min(int(limit), 500))], raw_lines[max(1, min(int(limit), 500)):]
+                if batch:
+                    atomic_write_bytes(queue, b"".join(line + b"\n" for line in remaining), 0o600)
+            if batch:
+                result = []
+                for line in batch:
+                    try:
+                        item = json.loads(line.decode("utf-8"))
+                        if isinstance(item, dict): result.append(item)
+                    except Exception: continue
+                return result
+        except Exception:
+            return []
+        if (stop_event and stop_event.is_set()) or time.monotonic() >= deadline: return []
+        time.sleep(0.1)
+
+
+def addon_transform_webhook_payload(database: str, name: str, target: dict[str, Any], event: str,
+                                    payload: dict[str, Any]) -> dict[str, Any]:
+    transformed = json.loads(json.dumps(payload, ensure_ascii=False))
+    try:
+        registry = _addon_registry_read()
+        for addon_id, entry in sorted(registry["addons"].items()):
+            if not isinstance(entry, dict) or not entry.get("enabled") or "webhook.transform" not in entry.get("permissions", []):
+                continue
+            path = ADDON_ROOT / str(entry.get("package_path", f"{addon_id}/{addon_id}.cdbm-addon"))
+            try:
+                package, source = _addon_integrity(path, addon_id)
+                namespace: dict[str, Any] = {"__name__": f"cdbm_addon_{addon_id.replace('-', '_')}"}
+                exec(compile(source, f"{addon_id}.py", "exec"), namespace, namespace)
+                handler = namespace[package["entrypoint"]]
+                parsed = urllib.parse.urlsplit(str(target.get("url", "")))
+                safe_destination = {"name": name, "scheme": parsed.scheme, "host": parsed.hostname or "", "path": parsed.path}
+                config_path = _addon_dir(addon_id) / "config.json"
+                config = _read_json_object(config_path) if config_path.is_file() else {}
+                context = _addon_context(addon_id, set(package["permissions"]), config, database=database, destination=safe_destination)
+                candidate = handler(context, transformed)
+                if candidate is not None:
+                    if not isinstance(candidate, dict): raise TypeError("Webhook transform entrypoint must return a JSON object or None.")
+                    json.dumps(candidate, ensure_ascii=False)
+                    transformed = candidate
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    error_log = _addon_dir(addon_id) / "worker.log"
+                    fd = os.open(error_log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                    try: os.write(fd, (f"{dt.datetime.now(dt.timezone.utc).isoformat()} transform error: {exc}\n").encode("utf-8", errors="replace"))
+                    finally: os.close(fd)
+    except Exception:
+        return transformed
+    return transformed
+
+
+def addon_start(addon_id: str, database: str | None = None, emit_event: bool = True) -> None:
+    addon_id = _addon_id(addon_id)
+    entry = _addon_state_entry(addon_id)
+    if not entry.get("enabled"): raise ValueError(f"Addon '{addon_id}' is disabled. Run 'addon_enable {addon_id}' first.")
+    if "bot.worker" not in entry.get("permissions", []): raise PermissionError(f"Addon '{addon_id}' did not declare bot.worker.")
+    package_path = ADDON_ROOT / str(entry.get("package_path", f"{addon_id}/{addon_id}.cdbm-addon"))
+    package, _source = _addon_integrity(package_path, addon_id)
+    if package["checksum_sha256"] != entry.get("checksum_sha256"): raise ValueError("Addon integrity does not match the registry.")
+    pid_path = _addon_worker_pid_path(addon_id)
+    if process_alive(pid_path):
+        cprint(f"Addon worker '{addon_id}' is already running.", YELLOW)
+        return
+    if pid_path.exists() or process_meta_path(pid_path).exists(): remove_managed_pid(pid_path)
+    state_dir = _addon_dir(addon_id)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_path = state_dir / "worker.log"
+    token = uuid.uuid4().hex
+    command = ["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--addon-worker", addon_id, token]
+    with open(log_path, "ab", buffering=0) as log_stream:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_stream, stderr=subprocess.STDOUT,
+                                cwd=str(pathlib.Path.cwd()), env=process_env(token), start_new_session=True, close_fds=True)
+    try:
+        write_managed_pid(pid_path, proc, token, f"addon:{addon_id}")
+        time.sleep(0.15)
+        if proc.poll() is not None:
+            output = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            remove_managed_pid(pid_path, token)
+            raise RuntimeError(f"Addon worker exited during startup: {output.strip() or 'no worker output'}")
+    except Exception:
+        with contextlib.suppress(Exception): proc.terminate()
+        raise
+    if emit_event: _addon_audit("addon.started", {"addon_id": addon_id, "pid": proc.pid}, database)
+    cprint(f"Addon worker '{addon_id}' started (PID {proc.pid}).")
+
+
+def addon_stop(addon_id: str, database: str | None = None, emit_event: bool = True) -> None:
+    addon_id = _addon_id(addon_id)
+    _addon_state_entry(addon_id)
+    stopped = stop_pid_file(_addon_worker_pid_path(addon_id))
+    if emit_event: _addon_audit("addon.stopped", {"addon_id": addon_id, "stopped": bool(stopped)}, database)
+    cprint(f"Addon worker '{addon_id}' {'stopped' if stopped else 'was not running'}.")
+
+
+def addon_delete(addon_id: str, database: str | None = None) -> None:
+    addon_id = _addon_id(addon_id)
+    entry = _addon_state_entry(addon_id)
+    addon_stop(addon_id, database, emit_event=False)
+    discovered = entry.get("discovered_source")
+    if discovered:
+        candidate = (ADDON_ROOT / str(discovered)).resolve()
+        try:
+            candidate.relative_to(ADDON_ROOT.resolve())
+            canonical = _addon_package_path(addon_id).resolve()
+            if candidate != canonical and candidate.is_file() and not candidate.is_symlink(): candidate.unlink()
+        except (ValueError, OSError): pass
+    state_dir = _addon_dir(addon_id)
+    if state_dir.is_symlink(): raise RuntimeError("Addon state directory is a symbolic link; refusing deletion.")
+    shutil.rmtree(state_dir, ignore_errors=False)
+    registry = _addon_registry_read()
+    registry["addons"].pop(addon_id, None)
+    _addon_registry_write(registry)
+    _addon_audit("addon.deleted", {"addon_id": addon_id}, database)
+    cprint(f"Addon '{addon_id}' and its state were deleted.")
+
+
+def addon_worker_main(addon_id: str, token: str) -> int:
+    addon_id = _addon_id(addon_id)
+    if not token or not hmac.compare_digest(os.environ.get("DBM_PROCESS_TOKEN", ""), token):
+        raise PermissionError("Addon worker process token validation failed.")
+    stop_event = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(Exception): signal.signal(sig, lambda _s, _f: stop_event.set())
+    pid_path = _addon_worker_pid_path(addon_id)
+    try:
+        entry = _addon_state_entry(addon_id)
+        if not entry.get("enabled") or "bot.worker" not in entry.get("permissions", []):
+            raise PermissionError("Addon is not enabled for worker execution.")
+        package_path = ADDON_ROOT / str(entry.get("package_path", f"{addon_id}/{addon_id}.cdbm-addon"))
+        package, source = _addon_integrity(package_path, addon_id)
+        if package["checksum_sha256"] != entry.get("checksum_sha256"): raise ValueError("Addon checksum changed after registration.")
+        config_path = _addon_dir(addon_id) / "config.json"
+        config = _read_json_object(config_path) if config_path.is_file() else {}
+        namespace: dict[str, Any] = {"__name__": f"cdbm_addon_worker_{addon_id.replace('-', '_')}"}
+        exec(compile(source, f"{addon_id}.py", "exec"), namespace, namespace)
+        handler = namespace[package["entrypoint"]]
+        context = _addon_context(addon_id, set(package["permissions"]), config, stop_event=stop_event)
+        handler(context, None)
+        return 0
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            log_path = _addon_dir(addon_id) / "worker.log"
+            fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            try: os.write(fd, (f"{dt.datetime.now(dt.timezone.utc).isoformat()} worker error: {exc}\n").encode("utf-8", errors="replace"))
+            finally: os.close(fd)
+        return 1
+    finally:
+        remove_managed_pid(pid_path, token)
+
+
+def _dispatch_command(db: str, command: str, raw_args: str) -> int:
+    """Return 0 when handled, 2 when the original Bash CLI should handle it."""
+    migrate_legacy_storage()
+    command = command.strip()
+    args = parse_args(raw_args)
+    try:
+        if command == "addon_list":
+            addon_list(args); return 0
+        if command == "addon_status":
+            if len(args) != 1: raise ValueError("Usage: addon_status <name>")
+            addon_status(args[0]); return 0
+        if command == "addon_start":
+            if len(args) != 1: raise ValueError("Usage: addon_start <name>")
+            addon_start(args[0], db); return 0
+        if command == "addon_stop":
+            if len(args) != 1: raise ValueError("Usage: addon_stop <name>")
+            addon_stop(args[0], db); return 0
+        if command == "addon_delete":
+            if len(args) != 1: raise ValueError("Usage: addon_delete <name>")
+            addon_delete(args[0], db); return 0
+        if command == "addon_install":
+            if len(args) != 1: raise ValueError("Usage: addon_install <name|path|url>")
+            addon_install(args[0], db); return 0
+        if command == "addon_enable":
+            if len(args) != 1: raise ValueError("Usage: addon_enable <name>")
+            _addon_set_enabled(args[0], True, db); return 0
+        if command == "addon_disable":
+            if len(args) != 1: raise ValueError("Usage: addon_disable <name>")
+            _addon_set_enabled(args[0], False, db); return 0
+        if command == "addon_configs":
+            if not args: raise ValueError("Usage: addon_configs <name> [key] [value]")
+            addon_configs(args[0], args[1:], db); return 0
+        if command == "addon_secret":
+            if len(args) < 2 or len(args) > 3: raise ValueError("Usage: addon_secret <name> <add|remove|list> [key]")
+            addon_secret_command(args[0], args[1], args[2] if len(args) == 3 else None, database=db); return 0
+        if command == "create_database":
+            parts = [parse_args(part)[0] for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else args
+            db_create(parts, event_db=db); return 0
+        if command == "drop_database":
+            parts = [parse_args(part)[0] for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else args
+            db_drop(parts, event_db=db); return 0
+        if command == "use":
+            if len(args) != 1: raise ValueError("Usage: use <name>")
+            name = valid_name(args[0], "database name")
+            if not (db_dir(name) / f"{name}.db").is_file():
+                raise FileNotFoundError(f"Database '{name}' does not exist.")
+            ensure_db_layout(name)
+            cprint(f"Switched to database: {name}")
+            emit_webhook_event(name, "database.selected", {"database": name})
+            return 0
+        if command == "rename_database":
+            rename_args = [parse_args(part)[0] for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else args
+            db_rename(rename_args); return 0
+        if command == "system_process":
+            if args and args[0] == "kill":
+                if len(args) != 2: raise ValueError("Usage: system_process kill <process|pid|addon:<name>>")
+                target = args[1]
+                killed = False
+                if DB_ROOT.exists():
+                    for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
+                        db_name = base.name
+                        for api_type in ("public", "secret"):
+                            pf = base / "api" / api_type / "api.pid"
+                            matches = (target == db_name or target == api_type or target == f"{db_name}-{api_type}"
+                                       or (target.isdigit() and pid_value(pf) == int(target)))
+                            if matches and pf.exists():
+                                killed = stop_pid_file(pf) or killed
+                        for func in ("backup", "backup_delete"):
+                            pf = base / "secrets" / f"backup_{func}.pid"
+                            viewer_pf = base / "secrets" / f"backup_{func}_viewer.pid"
+                            matches = (target == db_name or target in (func, f"backup_{func}")
+                                       or (target.isdigit() and (pid_value(pf) == int(target) or pid_value(viewer_pf) == int(target))))
+                            if matches:
+                                killed = stop_backup_worker(db_name, func) or killed
+                if target.startswith("addon:") or target.startswith("addon-"):
+                    addon_name = target.split(":", 1)[1] if target.startswith("addon:") else target[6:]
+                    killed = stop_pid_file(_addon_worker_pid_path(addon_name)) or killed
+                elif target.isdigit() and ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+                    for addon_dir in ADDON_ROOT.iterdir():
+                        if addon_dir.is_dir() and not addon_dir.is_symlink():
+                            pid_file = addon_dir / "worker.pid"
+                            if pid_value(pid_file) == int(target):
+                                killed = stop_pid_file(pid_file) or killed
+                if not killed:
+                    raise FileNotFoundError(f"Managed process '{target}' not found or could not be terminated. Arbitrary system PIDs are not accepted.")
+                cprint(f"Managed process '{target}' and its child processes were terminated successfully.")
+            else:
+                system_process(db)
+            return 0
+        if command == "system_terminate": system_terminate("--force" in args); return 0
+        if command == "import":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            dry_run = "--dry-run" in args
+            source_args = [x for x in args if x != "--dry-run"]
+            if len(source_args) != 1: raise ValueError("Usage: import <path> [--dry-run]")
+            import_database(db, source_args[0], dry_run=dry_run)
+            if dry_run:
+                emit_webhook_event(db, "data.dry_run_completed", {"source": source_args[0]})
+            return 0
+        if command == "export":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            emit_webhook_event(db, "data.export_started", {"command": "export"})
+            export_database(db, args); return 0
+        if command == "api_key":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            api_key_command(db, args); return 0
+        if command == "api_key_add":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            api_key_command(db, ["add"] + args); return 0
+        if command == "api_key_remove":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            api_key_command(db, ["remove"] + args); return 0
+        if command == "api_key_list":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            api_key_command(db, ["list"]); return 0
+        if command in ("api_setup", "api_edit", "api_start", "api_stop", "api_delete", "api_status", "api_request"):
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            if command == "api_request": api_request(db, args); return 0
+            api_type = args[0] if args else "public"
+            if command in ("api_setup", "api_edit") and len(args) >= 10:
+                cfg_path = api_cfg_path(db, api_type)
+                name, protocol, address, port_text, debug, key1, key2, allow_query_key, read_only = args[1:10]
+                remote_access = args[10].lower() if len(args) >= 11 else "false"
+                if protocol not in ("http", "https"): raise ValueError("Protocol must be http or https.")
+                if not port_text.isdigit() or not (1 <= int(port_text) <= 65535): raise ValueError("Port must be between 1 and 65535.")
+                if debug not in ("true", "false") or allow_query_key not in ("true", "false") or read_only not in ("true", "false") or remote_access not in ("true", "false"):
+                    raise ValueError("Debug, AllowQueryKey, ReadOnly and RemoteAccess values must be true or false.")
+                if remote_access == "true" and protocol != "https":
+                    raise ValueError("Automated remote access requires HTTPS.")
+                key1, key2 = resolve_key(db, key1), resolve_key(db, key2)
+                if not key1 or not key2 or hmac.compare_digest(key1, key2): raise ValueError("Two different, non-empty API keys are required.")
+                check_api_port_available(db, api_type, address, int(port_text))
+                was_running = process_alive(cfg_path.parent / "api.pid")
+                if was_running: stop_pid_file(cfg_path.parent / "api.pid")
+                register_key(db, key1); register_key(db, key2)
+                write_kv(cfg_path, {"Name": name, "Protocol": protocol, "Address": address, "Port": port_text,
+                                    "ApiDebug": debug, "SecretKey1": key1, "SecretKey2": key2,
+                                    "AllowQueryKey": allow_query_key, "ReadOnly": read_only, "RemoteAccess": remote_access}, 0o600)
+                auth_file = ensure_remote_access_authorization(db, api_type, read_kv(cfg_path), rotate=(command == "api_setup"))
+                if was_running: api_start(db, api_type)
+                if auth_file:
+                    cprint(f"CDBM remote authorization generated: {auth_file}", CYAN)
+                cprint(f"API ({api_type}) configuration {'created' if command == 'api_setup' else 'updated'} successfully.")
+                return 0
+            if api_type not in ("public", "secret"): raise ValueError("API type must be 'public' or 'secret'.")
+            if command == "api_setup": api_setup(db, api_type)
+            elif command == "api_edit": api_edit(db, api_type)
+            elif command == "api_start": api_start(db, api_type)
+            elif command == "api_stop":
+                pid_path = api_cfg_path(db, api_type).parent / "api.pid"
+                if not process_alive(pid_path):
+                    stop_pid_file(pid_path)
+                    cprint(f"API ({api_type}) is not currently running.", YELLOW)
+                else:
+                    stop_pid_file(pid_path); cprint(f"API ({api_type}) stopped successfully.")
+            elif command == "api_delete":
+                p = api_cfg_path(db, api_type).parent
+                if not (p / "api.cfg").exists(): raise FileNotFoundError(f"API ({api_type}) does not exist.")
+                stop_pid_file(p / "api.pid")
+                if p.exists(): shutil.rmtree(p)
+                cprint(f"API ({api_type}) deleted successfully.")
+            elif command == "api_status": api_status(db, api_type)
+            return 0
+        if command.startswith("webhook_"):
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            webhook_command(db, command, args); return 0
+        if command.startswith("conn_"):
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            if command == "conn_list": conn_list(db); return 0
+            if command == "conn_setup": conn_setup(db, args); return 0
+            if command == "conn_edit": conn_edit(db, args); return 0
+            if command == "conn_configs": conn_configs(db, args); return 0
+            if command == "conn_delete": conn_delete(db, args); return 0
+            if command == "conn_test": conn_status(db, args, test_only=True); return 0
+            if command == "conn_status": conn_status(db, args, test_only=False); return 0
+            if command == "conn_secret": conn_secret_command(db, args); return 0
+            raise ValueError(f"Unknown connection command: {command}")
+        if command == "backup":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            force = "--force" in args
+            names = [x for x in args if x != "--force"]
+            if len(names) > 1: raise ValueError("Backup name cannot contain spaces. Usage: backup <name> [--force]")
+            backup_name = names[0] if names else None
+            if backup_name:
+                valid_backup_name(backup_name)
+                cfg = read_backup_config(db)
+                suffix = ".tar.gz" if cfg_value(cfg, "auto_compression", "true").lower() == "true" else ".tar"
+                if cfg_value(cfg, "encrypt_backups", "false").lower() == "true": suffix += ".enc"
+                existing = backup_directory(db, cfg) / (backup_name + suffix)
+                if existing.exists() and not force:
+                    answer = input(f"Warning: Backup '{backup_name}' already exists and will be overwritten. Proceed? (yes/no): ").strip().lower()
+                    if answer != "yes": cprint("Action cancelled.", YELLOW); return 0
+                    force = True
+            create_backup(db, backup_name, force=force); return 0
+        if command == "backups":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            show_backups(db); return 0
+        if command == "backup_restore":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            force = "--force" in args; names = [x for x in args if x != "--force"]
+            if len(names) != 1: raise ValueError("Usage: backup_restore <name> [--force]")
+            restore_backup(db, names[0], force); return 0
+        if command == "backup_delete":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            force = "--force" in args; names = [x for x in args if x != "--force"]
+            if len(names) != 1: raise ValueError("Usage: backup_delete <name> [--force]")
+            if not force:
+                ans = input(f"Delete backup '{names[0]}'? (yes/no): ").strip().lower()
+                if ans != "yes": cprint("Action cancelled.", YELLOW); return 0
+            delete_backup(db, names[0]); return 0
+        if command == "backup_schedule":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            backup_schedule(db, args); return 0
+        if command == "backup_configs":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            backup_configs(db, args); return 0
+        if command == "show_databases":
+            list_databases(); return 0
+        if command == "storage_usage":
+            storage_usage(db, args); return 0
+        if command in ("describe", "dump_db"):
+            targets = args if command == "describe" and args else ([db] if not args else [args[0]])
+            if not targets or targets == ["none"]: raise ValueError("Database name required. Usage: describe <name>")
+            for target in targets:
+                database_describe(target, metadata_only=(command == "describe"))
+            return 0
+        if command == "api_permissions":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            api_permissions_command(db, args); return 0
+        if command == "show_tables":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            table_show(db, args); return 0
+        if command == "select_from":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            select_tables(db, args); return 0
+        if command == "search":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            search_table(db, args); return 0
+        if command == "index":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            index_command(db, args); return 0
+        if command == "insert_into":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            groups = [part.strip() for part in raw_args.split("&") if part.strip()]
+            if not groups: raise ValueError('Usage: insert_into <table[,table...]> <column> "<value with spaces>" [<column> "<value>"]')
+            for group in groups:
+                item_args = parse_args(group)
+                if len(item_args) < 3: raise ValueError("insert_into requires a table, at least one column, and one value.")
+                tables = _csv_names([item_args[0]])
+                for table in tables:
+                    table_insert(db, [table] + item_args[1:])
+            return 0
+        if command == "create_table":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            parts = [parse_args(part)[0] for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else args
+            table_create(db, parts); return 0
+        if command == "drop_table":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            parts = [parse_args(part)[0] for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else args
+            table_drop(db, parts); return 0
+        if command == "rename_table":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            table_rename(db, args); return 0
+        if command == "create_column":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            column_create(db, args); return 0
+        if command == "drop_column":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            column_drop(db, args); return 0
+        if command == "show_columns":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            if len(args) != 1: raise ValueError("Usage: show_columns <table[,table...]>")
+            column_show(db, args[0]); return 0
+        if command == "rename_column":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            column_rename(db, args); return 0
+        if command == "update":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            if len(args) != 4: raise ValueError('Usage: update <table[,table...]> <column> "<old>" "<new>"')
+            for table_name in _csv_names([args[0]]): update_rows(db, [table_name] + args[1:])
+            return 0
+        if command == "delete_from":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            if not args: raise ValueError("Usage: delete_from <table[,table...]>")
+            for table_name in _csv_names(args):
+                delete_rows(db, [table_name])
+            return 0
+        if command == "delete_record":
+            if db == "none": raise ValueError("No active database. Use 'use <name>' first.")
+            groups = [parse_args(part) for part in raw_args.split("&") if parse_args(part)] if "&" in raw_args else [args]
+            for group in groups:
+                if group:
+                    for table_name in _csv_names([group[0]]): delete_record_rows(db, [table_name] + group[1:])
+            return 0
+    except KeyboardInterrupt:
+        cprint("Operation cancelled.", YELLOW); return 0
+    except Exception as exc:
+        cprint(f"Error: {exc}", RED); return 1
+    return 2
+
+
+def _json_read_output(db: str, command: str, args: list[str]) -> bool:
+    if command == "addon_list":
+        addon_list(args + ["--json"])
+        return True
+    if command == "storage_usage":
+        storage_usage(db, args + ["--json"])
+        return True
+    if command == "select_from":
+        tables, limit, offset, conditions, order_by, descending = _parse_select_options(args)
+        if not tables: raise ValueError('Usage: select_from <table[,table...]> [--where="<column>=<value>"] [--order-by=<column>] [--desc] [--limit=N] [--offset=N]')
+        results = []
+        for table in tables:
+            cols, rows, _ = read_table(db, table)
+            total = len(rows)
+            rows = _apply_select_filters(cols, rows, conditions, order_by, descending)
+            matched = len(rows)
+            rows = rows[offset:offset + limit] if limit is not None else rows[offset:]
+            results.append({"table": table, "columns": cols, "records": [dict(zip(cols, row)) for row in rows],
+                            "total": total, "matched": matched, "limit": limit, "offset": offset,
+                            "order_by": order_by, "descending": descending,
+                            "where": [{"column": col, "value": val} for col, val in conditions]})
+        payload = results[0] if len(results) == 1 else {"tables": results}
+        print(json.dumps({"status": "success", "database": db, **payload}, ensure_ascii=False, indent=2))
+        return True
+    if command == "search":
+        if len(args) < 3: raise ValueError('Usage: search <table> <column> "<value>"')
+        table, column, value = args[0], args[1], " ".join(args[2:])
+        cols, rows, _ = read_table(db, table)
+        matches = search_rows(db, table, column, value, cols, rows)
+        print(json.dumps({"status": "success", "database": db, "table": table, "column": column,
+                          "value": value, "total": len(matches),
+                          "records": [dict(zip(cols, row)) for row in matches]}, ensure_ascii=False, indent=2))
+        return True
+    if command == "show_tables":
+        tables = sorted(p.name for p in dirs(db)["tables"].iterdir() if p.is_dir())
+        print(json.dumps({"status": "success", "database": db, "tables": tables}, ensure_ascii=False, indent=2))
+        return True
+    if command == "webhook_list" and not args:
+        webhook_list(db, as_json=True)
+        return True
+    return False
+
+
+def dispatch(db: str, command: str, raw_args: str) -> int:
+    """Execute a database-scoped command and publish success/failure audit events."""
+    command = command.strip()
+    args = parse_args(raw_args)
+    if command.startswith("--conn="):
+        connection_name = command.split("=", 1)[1].strip()
+        if not connection_name: raise ValueError("--conn requires a registered connection name.")
+        if not args: raise ValueError("Use --conn=<name> <command> [arguments].")
+        remote_command, remote_args = args[0], args[1:]
+        return connection_execute(db, connection_name, remote_command, remote_args)
+    connection_flags = [item for item in args if item.startswith("--conn=")]
+    if connection_flags:
+        if len(connection_flags) != 1: raise ValueError("Specify exactly one --conn=<name> flag per command.")
+        connection_name = connection_flags[0].split("=", 1)[1].strip()
+        if not connection_name: raise ValueError("--conn requires a connection name.")
+        remote_args = [item for item in args if not item.startswith("--conn=")]
+        return connection_execute(db, connection_name, command, remote_args)
+    json_requested = "--json" in args
+    if json_requested:
+        args = [x for x in args if x != "--json"]
+        if db == "none" and command not in {"storage_usage", "addon_list"}:
+            cprint("Error: No active database. Use 'use <name>' first.", RED)
+            return 1
+        try:
+            if _json_read_output(db, command, args):
+                if command == "select_from":
+                    for table_name in _csv_names([x for x in args if not x.startswith("--")]):
+                        emit_webhook_event(db, "record.queried", {"table": table_name, "command": command})
+                elif command == "search":
+                    emit_webhook_event(db, "record.searched", {"table": args[0] if args else "", "command": command})
+                elif command == "show_tables":
+                    emit_webhook_event(db, "table.listed", {"command": command, "output": "json"})
+                elif command == "webhook_list":
+                    emit_webhook_event(db, "webhook.listed", {"command": command, "output": "json"})
+                return 0
+        except Exception as exc:
+            failure_event = _command_failure_event(command)
+            if failure_event:
+                emit_webhook_event(db, failure_event, {"command": command, "error": str(exc)})
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"status": "error", "error": f"--json is not supported for '{command}'."}, ensure_ascii=False))
+        return 1
+    result = _dispatch_command(db, command, shlex.join(args))
+    if result == 0:
+        event_map = {
+            "create_table": "table.created", "drop_table": "table.dropped", "rename_table": "table.renamed",
+            "create_column": "column.created", "drop_column": "column.dropped", "rename_column": "column.renamed",
+            "insert_into": "record.inserted", "select_from": "record.queried", "search": "record.searched",
+            "update": "record.updated", "delete_record": "record.deleted", "delete_from": "table.truncated",
+            "index": None, "backup": "backup.created", "backups": "backup.listed", "backup_restore": "backup.restored",
+            "backup_delete": "backup.deleted", "backup_schedule": "backup.schedule_updated",
+            "backup_configs": "backup.config_updated", "export": "data.exported", "import": None,
+            "api_setup": "api.configured", "api_edit": "api.updated", "api_start": "api.started",
+            "api_stop": "api.stopped", "api_delete": "api.deleted", "api_permissions": "api.permissions_updated",
+            "api_key": None, "api_status": "api.status_checked", "api_request": "api.request_succeeded",
+            "webhook_setup": "webhook.added", "webhook_start": "webhook.updated",
+            "webhook_stop": "webhook.updated", "webhook_delete": "webhook.removed", "webhook_configs": "webhook.updated",
+            "webhook_edit": "webhook.updated", "webhook_test": "webhook.test_queued", "webhook_events": "webhook.events_updated",
+            "webhook_secret": None, "webhook_list": "webhook.listed", "webhook_status": "webhook.status_checked",
+            "system_process": None, "storage_usage": None, "conn_setup": "conn.created", "conn_edit": "conn.updated",
+            "conn_configs": "conn.config_updated", "conn_delete": "conn.deleted", "conn_test": "conn.tested",
+            "conn_status": "conn.status_checked", "conn_list": "conn.listed", "conn_secret": None,
+            "show_databases": "database.listed", "describe": "database.described", "dump_db": "database.dumped",
+            "show_tables": "table.listed", "show_columns": "column.listed",
+        }
+        if command == "webhook_secret" and args:
+            event = {"add": "webhook.secret_added", "remove": "webhook.secret_removed", "list": "webhook.secret_listed"}.get(args[0], "webhook.operation_failed")
+            emit_webhook_event(db, event, {"action": args[0]})
+        elif command == "conn_secret" and args:
+            event = {"add": "conn.secret_added", "remove": "conn.secret_removed", "list": "conn.secret_listed"}.get(args[0], "conn.operation_failed")
+            emit_webhook_event(db, event, {"action": args[0]})
+        elif command == "api_key" and args:
+            ev = {"add": "api.key_added", "remove": "api.key_removed", "list": "api.key_listed"}.get(args[0])
+            if ev: emit_webhook_event(db, ev, {"action": args[0]})
+        elif command == "webhook_configs" and len(args) < 3:
+            emit_webhook_event(db, "webhook.config_checked", {"webhook": args[0] if args else ""})
+        elif command == "conn_configs" and len(args) < 3:
+            emit_webhook_event(db, "conn.config_checked", {"connection": args[0] if args else ""})
+        elif command == "index" and len(args) == 2:
+            ev = {"on": "index.enabled", "off": "index.disabled", "rebuild": "index.rebuilt", "status": "index.status_checked"}.get(args[1])
+            if ev: emit_webhook_event(db, ev, {"table": args[0]})
+        elif command == "system_process":
+            event = "system.process_killed" if args and args[0] == "kill" else "system.process_listed"
+            emit_webhook_event(db, event, {"target": args[1] if len(args) > 1 else ""})
+        elif command == "webhook_events":
+            emit_webhook_event(db, "webhook.events_updated", {"event": args[0] if args else "", "state": args[1] if len(args) > 1 else ""})
+        elif event_map.get(command):
+            event = event_map[command]
+            if command in {"create_table", "drop_table", "select_from", "delete_from", "show_tables", "create_column", "drop_column", "show_columns", "search", "insert_into", "update", "delete_record"} and args:
+                tables = _csv_names([args[0]])
+                for table_name in tables:
+                    emit_webhook_event(db, event, {"command": command, "table": table_name})
+            elif command == "show_databases":
+                emit_webhook_event(db, event, {"command": command})
+            elif command in {"api_setup", "api_edit"}:
+                api_type = args[0] if args else "public"
+                remote_state = read_kv(api_cfg_path(db, api_type)).get("RemoteAccess", "false").lower()
+                emit_webhook_event(db, event, {"command": command, "api_type": api_type})
+                emit_webhook_event(db, "api.remote_access_enabled" if remote_state == "true" else "api.remote_access_disabled",
+                                   {"api_type": api_type})
+            else:
+                emit_webhook_event(db, event, {"command": command})
+    else:
+        failure_event = _command_failure_event(command)
+        if command in {"api_key", "webhook_secret", "conn_secret"} and args:
+            action = args[0].lower()
+            if command == "api_key":
+                failure_event = {"add": "api.key_add_failed", "remove": "api.key_remove_failed", "list": "api.key_list_failed"}.get(action, "api.operation_failed")
+            elif command == "webhook_secret":
+                failure_event = {"add": "webhook.secret_add_failed", "remove": "webhook.secret_remove_failed", "list": "webhook.secret_list_failed"}.get(action, "webhook.operation_failed")
+            else:
+                failure_event = {"add": "conn.secret_add_failed", "remove": "conn.secret_remove_failed", "list": "conn.secret_list_failed"}.get(action, "conn.operation_failed")
+        elif command == "index" and len(args) > 1:
+            failure_event = {"on": "index.enable_failed", "off": "index.disable_failed", "rebuild": "index.rebuild_failed"}.get(args[1].lower(), "index.operation_failed")
+        elif command == "system_process" and not (args and args[0] == "kill"):
+            failure_event = "system.process_list_failed"
+        if failure_event:
+            emit_webhook_event(db, failure_event, {"command": command, "error": "Command execution failed."})
+        if command in {"api_setup", "api_edit"}:
+            api_type = args[0] if args and args[0] in {"public", "secret"} else "public"
+            remote_enabled = read_kv(api_cfg_path(db, api_type)).get("RemoteAccess", "false").lower() == "true"
+            if remote_enabled:
+                emit_webhook_event(db, "api.remote_access_failed", {"api_type": api_type, "command": command})
+    return result
+
+
+def _command_failure_event(command: str) -> str:
+    mapping = {
+        "create_database": "database.create_failed", "drop_database": "database.drop_failed",
+        "rename_database": "database.rename_failed", "use": "database.select_failed",
+        "describe": "database.describe_failed", "dump_db": "database.dump_failed",
+        "create_table": "table.create_failed", "drop_table": "table.drop_failed",
+        "rename_table": "table.rename_failed", "show_tables": "table.query_failed",
+        "create_column": "column.create_failed", "drop_column": "column.drop_failed",
+        "rename_column": "column.rename_failed", "show_columns": "column.list_failed",
+        "insert_into": "record.insert_failed", "select_from": "record.query_failed",
+        "search": "record.search_failed", "update": "record.update_failed",
+        "delete_record": "record.delete_failed", "delete_from": "table.truncate_failed",
+        "index": "index.operation_failed", "import": "data.import_failed", "export": "data.export_failed",
+        "backup": "backup.failed", "backups": "backup.list_failed", "backup_restore": "backup.restore_failed",
+        "backup_delete": "backup.delete_failed", "backup_schedule": "backup.schedule_update_failed",
+        "backup_configs": "backup.config_update_failed", "api_setup": "api.configuration_failed",
+        "api_edit": "api.update_failed", "api_start": "api.start_failed", "api_stop": "api.stop_failed",
+        "api_delete": "api.delete_failed", "api_permissions": "api.permission_update_failed",
+        "api_request": "api.request_failed", "api_status": "api.status_failed",
+        "api_key": "api.key_add_failed", "webhook_setup": "webhook.create_failed",
+        "webhook_edit": "webhook.update_failed", "webhook_configs": "webhook.update_failed",
+        "webhook_delete": "webhook.delete_failed", "webhook_secret": "webhook.secret_add_failed",
+        "webhook_events": "webhook.operation_failed", "webhook_test": "webhook.test_failed",
+        "webhook_list": "webhook.list_failed", "webhook_status": "webhook.status_failed",
+        "webhook_start": "webhook.start_failed", "webhook_stop": "webhook.stop_failed",
+        "conn_setup": "conn.create_failed", "conn_edit": "conn.update_failed",
+        "conn_configs": "conn.config_failed", "conn_delete": "conn.delete_failed",
+        "conn_test": "conn.test_failed", "conn_status": "conn.status_failed", "conn_list": "conn.list_failed",
+        "conn_secret": "conn.secret_add_failed", "show_databases": "database.list_failed",
+        "system_process": "system.process_kill_failed",
+        "addon_install": "addon.install_failed", "addon_start": "addon.start_failed", "addon_stop": "addon.stop_failed",
+        "addon_list": "addon.operation_failed", "addon_status": "addon.operation_failed",
+        "addon_operation": "addon.operation_failed", "addon_enable": "addon.operation_failed",
+        "addon_disable": "addon.operation_failed", "addon_delete": "addon.operation_failed",
+        "addon_configs": "addon.operation_failed", "addon_secret": "addon.operation_failed",
+        "system_terminate": "system.terminate_failed",
+    }
+    return mapping.get(command, "")
+
+
+def _auto_repair_workspace() -> None:
+    if ROOT.is_symlink() or DB_ROOT.is_symlink() or ADDON_ROOT.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        DB_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (ROOT / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
+        ADDON_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(ROOT, 0o700); os.chmod(DB_ROOT, 0o700); os.chmod(ROOT / "runtime", 0o700); os.chmod(ADDON_ROOT, 0o700)
+    if DB_ROOT.is_dir() and not DB_ROOT.is_symlink():
+        for base in sorted(DB_ROOT.iterdir(), key=lambda item: item.name.casefold()):
+            if not base.is_dir() or base.is_symlink(): continue
+            try:
+                valid_name(base.name, "database name")
+                ensure_db_layout(base.name)
+                d = dirs(base.name)
+                for directory in (d["base"], d["tables"], d["api"], d["secrets"], d["backups"],
+                                  d["api"] / "public", d["api"] / "secret"):
+                    if directory.exists() and directory.is_dir() and not directory.is_symlink(): os.chmod(directory, 0o700)
+                for path in (d["keys_cfg"], d["secrets_env"], d["webhook_secrets"], d["connection_secrets"],
+                             d["webhooks_cfg"], d["webhook_events"], d["connections_cfg"], d["backup_cfg"],
+                             d["schedule_cfg"], _secret_master_path(base.name)):
+                    if path.exists() and path.is_file() and not path.is_symlink(): os.chmod(path, 0o600)
+                for api_type in ("public", "secret"):
+                    cfg = d["api"] / api_type / "api.cfg"
+                    for path in (cfg, d["api"] / api_type / "permissions.cfg", d["api"] / api_type / "server.key", d["api"] / api_type / "server.pem"):
+                        if path.exists() and path.is_file() and not path.is_symlink(): os.chmod(path, 0o600)
+                    with contextlib.suppress(Exception): process_alive(d["api"] / api_type / "api.pid")
+                for stale_pid in d["secrets"].glob("backup_*.pid"):
+                    with contextlib.suppress(Exception): process_alive(stale_pid)
+                for current, dirs_list, files in os.walk(d["base"], followlinks=False):
+                    current_path = pathlib.Path(current)
+                    safe_dirs = []
+                    for name in dirs_list:
+                        directory = current_path / name
+                        if directory.is_symlink(): continue
+                        safe_dirs.append(name)
+                        with contextlib.suppress(OSError): os.chmod(directory, 0o700)
+                    dirs_list[:] = safe_dirs
+                    for name in files:
+                        path = current_path / name
+                        if path.is_symlink(): continue
+                        mode = 0o700 if name.endswith(".sh") else 0o600
+                        with contextlib.suppress(OSError): os.chmod(path, mode)
+            except Exception:
+                continue
+    runtime = ROOT / "runtime"
+    if runtime.is_dir() and not runtime.is_symlink():
+        for current, dirs_list, files in os.walk(runtime, followlinks=False):
+            current_path = pathlib.Path(current)
+            safe_dirs = []
+            for name in dirs_list:
+                directory = current_path / name
+                if directory.is_symlink(): continue
+                safe_dirs.append(name)
+                with contextlib.suppress(OSError): os.chmod(directory, 0o700)
+            dirs_list[:] = safe_dirs
+            for name in files:
+                path = current_path / name
+                if path.is_symlink(): continue
+                with contextlib.suppress(OSError): os.chmod(path, 0o600)
+        for path in runtime.rglob("*.pid"):
+            with contextlib.suppress(Exception): process_alive(path)
+        for path in runtime.rglob("*.pid.meta.json"):
+            pid_path = path.with_name(path.name.removesuffix(".meta.json"))
+            if not pid_path.exists():
+                with contextlib.suppress(OSError): path.unlink()
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for current, dirs_list, files in os.walk(ADDON_ROOT, followlinks=False):
+            current_path = pathlib.Path(current)
+            safe_dirs = []
+            for name in dirs_list:
+                directory = current_path / name
+                if directory.is_symlink(): continue
+                safe_dirs.append(name)
+                with contextlib.suppress(OSError): os.chmod(directory, 0o700)
+            dirs_list[:] = safe_dirs
+            for name in files:
+                path = current_path / name
+                if path.is_symlink(): continue
+                with contextlib.suppress(OSError): os.chmod(path, 0o600)
+        with contextlib.suppress(OSError): os.chmod(ADDON_ROOT / ".addon_secrets_master.key", 0o600)
+        with contextlib.suppress(OSError): os.chmod(ADDON_REGISTRY, 0o600)
+        with contextlib.suppress(Exception): addon_discover()
+
+
+def _active_managed_processes() -> list[str]:
+    active: list[str] = []
+    if DB_ROOT.is_dir() and not DB_ROOT.is_symlink():
+        for base in DB_ROOT.iterdir():
+            if not base.is_dir() or base.is_symlink(): continue
+            for api_type in ("public", "secret"):
+                pid_file = base / "api" / api_type / "api.pid"
+                if process_alive(pid_file): active.append(f"API {base.name}/{api_type} (PID {pid_value(pid_file)})")
+            secrets_dir = base / "secrets"
+            if secrets_dir.is_dir() and not secrets_dir.is_symlink():
+                for pid_file in secrets_dir.glob("backup_*.pid"):
+                    if process_alive(pid_file): active.append(f"Backup worker {base.name}/{pid_file.stem} (PID {pid_value(pid_file)})")
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in ADDON_ROOT.iterdir():
+            if not addon_dir.is_dir() or addon_dir.is_symlink(): continue
+            pid_file = addon_dir / "worker.pid"
+            if process_alive(pid_file): active.append(f"Addon worker {addon_dir.name} (PID {pid_value(pid_file)})")
+    return active
+
+
+def _start_background_auto_repair() -> threading.Event | None:
+    if SHELL_SCRIPT.name != "cdbm":
+        return None
+    stop_event = threading.Event()
+    def repair_loop() -> None:
+        while not stop_event.wait(60):
+            with contextlib.suppress(Exception): _auto_repair_workspace()
+    threading.Thread(target=repair_loop, name="cdbm-auto-repair", daemon=True).start()
+    return stop_event
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--complete-addons":
+        registry = _addon_registry_read()
+        for name in sorted(registry["addons"]): print(name)
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--complete-addon-install":
+        registry = _addon_registry_read()
+        for name in sorted(registry["addons"]): print(name)
+        return 0
+    if len(sys.argv) >= 3 and sys.argv[1] == "--complete-addon-config-keys":
+        addon_id = _addon_id(sys.argv[2])
+        config = _read_json_object(_addon_dir(addon_id) / "config.json")
+        for name in sorted(config): print(name)
+        return 0
+    if len(sys.argv) >= 3 and sys.argv[1] == "--complete-addon-secret-keys":
+        addon_id = _addon_id(sys.argv[2])
+        for name in sorted(_addon_secret_records(addon_id)): print(name)
+        return 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "--addon-worker":
+        return addon_worker_main(sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--complete-api-keys":
+        db = valid_name(sys.argv[2], "database name")
+        for name, _ in key_records(db): print(name)
+        return 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "--complete-secret-names":
+        db, kind = valid_name(sys.argv[2], "database name"), sys.argv[3]
+        records = webhook_secret_records(db) if kind == "webhook" else connection_secret_records(db) if kind == "connection" else None
+        if records is None: return 2
+        for name in records: print(name)
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--lifecycle-check":
+        active = _active_managed_processes()
+        if active:
+            for item in active: print(f"[LIFECYCLE] Active managed process: {item}", file=sys.stderr)
+            return 3
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--auto-repair":
+        _auto_repair_workspace()
+        return 0
+    _auto_repair_workspace()
+    if len(sys.argv) >= 7 and sys.argv[1] == "--webhook-deliver":
+        db, name, event, payload_json, delivery_id = sys.argv[2:7]
+        payload = json.loads(payload_json)
+        record = webhook_records(db).get(name)
+        if record is None: return 0
+        _deliver_webhook(db, name, record, event, payload, delivery_id)
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--serve":
+        repair_stop = _start_background_auto_repair()
+        try: server_main(sys.argv[2], sys.argv[3])
+        finally:
+            if repair_stop is not None: repair_stop.set()
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
+        repair_stop = _start_background_auto_repair()
+        try: worker_main(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        finally:
+            if repair_stop is not None: repair_stop.set()
+        return 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "--remote-exec":
+        return remote_cli_exec(sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 4 and sys.argv[2] == "__noninteractive__":
+        db = sys.argv[1]
+        tokens = shlex.split(sys.argv[3])
+        json_flag = len(sys.argv) >= 5 and sys.argv[4].lower() == "true"
+        if not tokens: raise ValueError("The --exec command string is empty.")
+        command = tokens[0]
+        raw_args = shlex.join(tokens[1:])
+        if json_flag and "--json" not in tokens: raw_args = (raw_args + " --json").strip()
+        return dispatch(db, command, raw_args)
+    if len(sys.argv) < 4: return 2
+    return dispatch(sys.argv[1], sys.argv[2], sys.argv[3])
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+
+#__DBM_PYTHON_END__
+__DB_MANAGER_PYTHON_PAYLOAD__
