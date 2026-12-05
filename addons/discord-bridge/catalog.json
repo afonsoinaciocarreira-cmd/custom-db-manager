@@ -1,0 +1,12 @@
+{
+  "format": "custom-db-manager-addon-catalog",
+  "format_version": 1,
+  "addon_id": "discord-bridge",
+  "name": "Discord Bridge",
+  "version": "1.0.0",
+  "min_cdbm_version": "1.0.5",
+  "description": "Example webhook transformer and database event worker.",
+  "permissions": ["webhook.transform", "bot.worker"],
+  "checksum_sha256": "<copy the package checksum_sha256 value>",
+  "package_file": "discord-bridge.cdbm-addon"
+}
