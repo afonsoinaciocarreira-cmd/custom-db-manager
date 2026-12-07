@@ -19,6 +19,10 @@ HOST=$(hostname 2>/dev/null || echo "localhost")
 SCRIPT_FILE=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$SCRIPT_FILE")" 2>/dev/null && pwd -P)
 
+# ==========================================================================
+# Project root resolution
+# ==========================================================================
+
 _cdbm_project_root_file() {
     printf '%s.root' "$1"
 }
@@ -77,6 +81,10 @@ cd -- "$CDBM_PROJECT_ROOT" || {
 }
 export DB_MANAGER_ROOT="$CDBM_PROJECT_ROOT"
 
+# ==========================================================================
+# Python bridge
+# ==========================================================================
+
 # Python code is embedded below this Bash program and extracted directly from
 # this same file. The delivered application is therefore one self-contained
 # .sh file; API and backup child processes relaunch this file as well.
@@ -85,6 +93,10 @@ _dbm_python() {
         sed -n '/^#__DBM_PYTHON_BEGIN__$/,/^#__DBM_PYTHON_END__$/p' "$SCRIPT_FILE" | sed '1d;$d'
     )
 }
+
+# ==========================================================================
+# Terminal output
+# ==========================================================================
 
 clear() {
     if [ -t 1 ]; then printf '\033[H\033[2J\033[3J'; fi
@@ -95,6 +107,10 @@ clear() {
 }
 
 show_banner() { clear; }
+
+# ==========================================================================
+# Lifecycle: install, update, repair and uninstall
+# ==========================================================================
 
 _cdbm_log() {
     local tag="$1"; shift
@@ -347,6 +363,10 @@ HISTSIZE=100000
 HISTFILESIZE=100000
 shopt -s histappend 2>/dev/null || true
 
+# ==========================================================================
+# Help
+# ==========================================================================
+
 show_help() {
     local page="${1:-1}"
     if [[ "$page" == "2" ]]; then
@@ -466,6 +486,10 @@ show_help() {
 }
 
 
+# ==========================================================================
+# Command history
+# ==========================================================================
+
 history_file_for_db() {
     if [ "$CURRENT_DB" = "none" ]; then
         printf '%s' "db_manage/runtime/.cli_history"
@@ -546,6 +570,10 @@ if [ "${1:-}" = "--db" ] || [ "${1:-}" = "--exec" ] || [ "${1:-}" = "--json" ]; 
     _dbm_python "$_DBM_DB" "__noninteractive__" "$_DBM_EXEC" "$_DBM_JSON"
     exit $?
 fi
+
+# ==========================================================================
+# Tab completion
+# ==========================================================================
 
 _dbm_readline_complete() {
     local left="${READLINE_LINE:0:READLINE_POINT}" right="${READLINE_LINE:READLINE_POINT}" current="" command_name="" candidates="" prefix="" common="" candidate="" db_path="" conn_flag="false" trailing_space="false" word_count=0 new_left=""
@@ -776,6 +804,10 @@ _dbm_readline_complete() {
         fi
     fi
 }
+# ==========================================================================
+# Interactive shell: startup and command loop
+# ==========================================================================
+
 bind 'set enable-bracketed-paste on' 2>/dev/null || true
 bind 'set enable-meta-key on' 2>/dev/null || true
 bind -x '"\C-i": _dbm_readline_complete' 2>/dev/null || true
@@ -1033,153 +1065,63 @@ _SECRET_FILE_PREFIX = b"CDBM-ENC-V1\n"
 _SECRET_VALUE_PREFIX = "CDBM-ENC-V1:"
 
 
-def _database_for_secret_path(path: pathlib.Path) -> str | None:
-    try:
-        relative = path.absolute().relative_to(DB_ROOT.absolute())
-        return relative.parts[0] if len(relative.parts) >= 2 else None
-    except (ValueError, OSError):
-        return None
+CDBM_FORMAT = "custom-db-manager-remote-auth"
+CDBM_FORMAT_VERSION = 1
+REMOTE_SCOPES = ["database.read", "database.write", "schema.write", "backup.manage", "data.import_export",
+                 "webhook.manage", "api.manage", "system.process.read"]
+REMOTE_COMMANDS = {
+    "describe", "dump_db", "show_tables", "show_columns", "search", "index", "rename_table",
+    "create_column", "drop_column", "rename_column", "update", "import", "export", "backup", "backups",
+    "backup_restore", "backup_delete", "backup_schedule", "backup_configs", "api_status", "api_start",
+    "webhook_list", "webhook_status", "webhook_start", "webhook_stop", "webhook_delete", "webhook_test",
+    "webhook_configs", "webhook_events", "create_table", "drop_table", "select_from", "insert_into",
+    "delete_from", "delete_record", "create_dir", "drop_dir", "move_dir", "rename_dir", "show_dir", "config_dir",
+    "create_file", "drop_file", "move_file", "rename_file", "show_files", "edit_file", "config_files"
+}
+REMOTE_COMMAND_SCOPES = {
+    "describe": "database.read", "dump_db": "database.read", "show_tables": "database.read",
+    "show_columns": "database.read", "search": "database.read", "select_from": "database.read",
+    "index": "database.read", "create_table": "schema.write", "drop_table": "schema.write",
+    "rename_table": "schema.write", "create_column": "schema.write", "drop_column": "schema.write",
+    "rename_column": "schema.write", "insert_into": "database.write", "update": "database.write",
+    "delete_from": "database.write", "delete_record": "database.write", "backup": "backup.manage",
+    "backups": "backup.manage", "backup_restore": "backup.manage", "backup_delete": "backup.manage",
+    "backup_schedule": "backup.manage", "backup_configs": "backup.manage", "import": "data.import_export",
+    "export": "data.import_export", "api_status": "api.manage", "api_start": "api.manage",
+    "webhook_list": "webhook.manage", "webhook_status": "webhook.manage", "webhook_start": "webhook.manage",
+    "webhook_stop": "webhook.manage", "webhook_delete": "webhook.manage", "webhook_test": "webhook.manage",
+    "webhook_configs": "webhook.manage", "webhook_events": "webhook.manage",
+    "create_dir": "database.write", "drop_dir": "database.write", "move_dir": "database.write",
+    "rename_dir": "database.write", "show_dir": "database.read", "config_dir": "database.write",
+    "create_file": "database.write", "drop_file": "database.write", "move_file": "database.write",
+    "rename_file": "database.write", "show_files": "database.read", "edit_file": "database.write",
+    "config_files": "database.write"
+}
 
 
-def _secret_master_path(db: str) -> pathlib.Path:
-    return dirs(db)["secrets"] / ".secrets_master.key"
+_ADDON_READ_COMMANDS = {"describe", "dump_db", "show_tables", "show_columns", "select_from", "search"}
+_ADDON_WRITE_COMMANDS = {"insert_into", "update", "delete_from", "delete_record", "create_table", "drop_table",
+                        "rename_table", "create_column", "drop_column", "rename_column"}
 
 
-def _ensure_secret_master_key(db: str) -> pathlib.Path:
-    key_path = _secret_master_path(db)
-    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if key_path.is_symlink():
-        raise RuntimeError(f"The local secrets master key must not be a symbolic link: {key_path}")
-    if not key_path.exists():
-        d = dirs(db)
-        encrypted_state = False
-        for candidate in (d["keys_cfg"], d["secrets_env"], d["webhook_secrets"], d["connection_secrets"]):
-            if candidate.is_file() and candidate.read_bytes().startswith(_SECRET_FILE_PREFIX):
-                encrypted_state = True
-                break
-        if not encrypted_state:
-            for api_type in ("public", "secret"):
-                cfg = d["api"] / api_type / "api.cfg"
-                if cfg.is_file() and _SECRET_VALUE_PREFIX.encode("ascii") in cfg.read_bytes():
-                    encrypted_state = True
-                    break
-        if encrypted_state:
-            raise RuntimeError(
-                f"The master key for database '{db}' is missing. Encrypted secrets were left untouched; "
-                "restore the original secrets/.secrets_master.key from a secure external copy."
-            )
-        key_data = base64.urlsafe_b64encode(os.urandom(48)) + b"\n"
-        try:
-            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(key_data)
-                stream.flush()
-                os.fsync(stream.fileno())
-    if not key_path.is_file():
-        raise RuntimeError(f"The local secrets master key is not a regular file: {key_path}")
-    os.chmod(key_path, 0o600)
-    if not key_path.read_bytes().strip():
-        raise RuntimeError(f"The local secrets master key is empty: {key_path}")
-    return key_path
+_NATIVE_TOKEN_RE = re.compile(
+    r"(?P<space>\s+)|(?P<comment>\#[^\n]*)|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')|"
+    r"(?P<number>\d+(?:\.\d+)?)|(?P<identifier>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"(?P<operator>==|!=|<=|>=|&&|\|\||\*\*|//|[{}()\[\],;:.=+*/%<>!-])"
+)
 
 
-def _openssl_secret(payload: bytes, db: str, decrypt: bool = False) -> bytes:
-    key_path = _ensure_secret_master_key(db)
-    command = ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-a", "-A", "-pass", f"file:{key_path}"]
-    if decrypt:
-        command.insert(2, "-d")
-    try:
-        result = subprocess.run(command, input=payload, capture_output=True, check=False)
-    except FileNotFoundError as exc:
-        raise RuntimeError("OpenSSL is required for database secret encryption.") from exc
-    if result.returncode:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError("Local secret encryption/decryption failed" + (f": {message}" if message else "."))
-    return result.stdout
+FS_COMMANDS = {
+    "create_dir", "drop_dir", "move_dir", "rename_dir", "show_dir", "config_dir",
+    "create_file", "drop_file", "move_file", "rename_file", "show_files", "edit_file", "config_files",
+}
+_FS_META_NAME = ".cdbm_fs_metadata.json"
+_FS_QUERY_FLAGS = {"--where", "--order-by", "--limit", "--offset"}
 
 
-def _is_whole_encrypted_secret(path: pathlib.Path) -> bool:
-    return path.name in _SECRET_FILE_NAMES and _database_for_secret_path(path) is not None
-
-
-def _encrypt_secret_file_bytes(path: pathlib.Path, payload: bytes) -> bytes:
-    if not _is_whole_encrypted_secret(path) or payload.startswith(_SECRET_FILE_PREFIX):
-        return payload
-    db = _database_for_secret_path(path)
-    assert db is not None
-    encrypted = _openssl_secret(payload, db)
-    return _SECRET_FILE_PREFIX + encrypted + b"\n"
-
-
-def _decrypt_secret_file_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
-    if not _is_whole_encrypted_secret(path):
-        return payload
-    db = _database_for_secret_path(path)
-    assert db is not None
-    if payload.startswith(_SECRET_FILE_PREFIX):
-        return _openssl_secret(payload[len(_SECRET_FILE_PREFIX):].strip(), db, decrypt=True)
-    if migrate:
-        atomic_write_bytes(path, payload, 0o600)
-    return payload
-
-
-def _encrypt_api_config_bytes(path: pathlib.Path, payload: bytes) -> bytes:
-    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
-        return payload
-    db = _database_for_secret_path(path)
-    assert db is not None
-    lines = payload.decode("utf-8", errors="strict").splitlines()
-    result = []
-    for line in lines:
-        if "=" not in line:
-            result.append(line)
-            continue
-        key, value = line.split("=", 1)
-        if key.strip() in {"SecretKey1", "SecretKey2"} and value and not value.startswith(_SECRET_VALUE_PREFIX):
-            cipher = _openssl_secret(value.encode("utf-8"), db)
-            value = _SECRET_VALUE_PREFIX + base64.b64encode(cipher).decode("ascii")
-        result.append(f"{key}={value}")
-    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
-
-
-def _decrypt_api_config_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
-    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
-        return payload
-    db = _database_for_secret_path(path)
-    assert db is not None
-    lines = payload.decode("utf-8", errors="replace").splitlines()
-    result = []
-    changed = False
-    for line in lines:
-        if "=" not in line:
-            result.append(line)
-            continue
-        key, value = line.split("=", 1)
-        if key.strip() in {"SecretKey1", "SecretKey2"} and value.startswith(_SECRET_VALUE_PREFIX):
-            cipher = base64.b64decode(value[len(_SECRET_VALUE_PREFIX):], validate=True)
-            value = _openssl_secret(cipher, db, decrypt=True).decode("utf-8")
-        elif key.strip() in {"SecretKey1", "SecretKey2"} and value:
-            changed = True
-        result.append(f"{key}={value}")
-    if changed and migrate:
-        atomic_write_bytes(path, payload, 0o600)
-    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
-
-
-def _read_secret_aware_bytes(path: pathlib.Path) -> bytes:
-    payload = path.read_bytes()
-    if _is_whole_encrypted_secret(path):
-        return _decrypt_secret_file_bytes(path, payload)
-    if path.name == "api.cfg" and _database_for_secret_path(path) is not None:
-        decoded = _decrypt_api_config_bytes(path, payload)
-        if decoded != payload:
-            return decoded
-        return decoded
-    return payload
-
+# ==========================================================================
+# Core primitives: names, locking, atomic writes, layout, console output
+# ==========================================================================
 
 def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int | None = None) -> None:
     if _is_whole_encrypted_secret(path):
@@ -1349,26 +1291,6 @@ def migrate_legacy_storage() -> None:
     atomic_write_text(marker, "migrated\n", 0o600)
 
 
-def write_api_server_stub(db: str, api_type: str, api_dir: pathlib.Path) -> None:
-    path = api_dir / "server.py"
-    content = (
-        "#!/usr/bin/env bash\n"
-        "# DB_MANAGER_EXT_SERVER_STUB\n"
-        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --serve {shlex.quote(db)} {shlex.quote(api_type)}\n"
-    )
-    atomic_write_text(path, content, 0o700)
-
-
-def write_backup_server_stub(db: str, secrets_dir: pathlib.Path) -> None:
-    path = secrets_dir / "backup_server.py"
-    content = (
-        "#!/usr/bin/env bash\n"
-        "# DB_MANAGER_EXT_BACKUP_STUB\n"
-        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --worker {shlex.quote(db)} \"$1\" \"${{2:-300}}\"\n"
-    )
-    atomic_write_text(path, content, 0o700)
-
-
 def ensure_db_layout(db: str) -> dict[str, pathlib.Path]:
     migrate_legacy_storage()
     d = dirs(db)
@@ -1454,131 +1376,6 @@ def ensure_db_layout(db: str) -> dict[str, pathlib.Path]:
     return d
 
 
-def default_backup_config() -> dict[str, dict[str, str]]:
-    return {
-        "General": {"default_backup_name": "auto", "auto_compression": "true", "verify_integrity": "false", "backup_storage_path": ""},
-        "Retention": {"max_backups": "10", "auto_cleanup": "false", "keep_daily": "false", "keep_weekly": "false"},
-        "Schedule": {"default_interval": "1h", "background_daemon": "true", "notify_on_completion": "false"},
-        "Security": {"encrypt_backups": "false", "storage_permissions": "700", "sign_manifest": "false"},
-    }
-
-
-def write_backup_config(path: pathlib.Path, cfg: dict[str, dict[str, str]]) -> None:
-    lines = []
-    for section, values in cfg.items():
-        lines.append(f"[{section}]")
-        lines.extend(f"{k}={v}" for k, v in values.items())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, "\n".join(lines) + "\n", 0o600)
-
-
-def read_backup_config(db: str) -> dict[str, dict[str, str]]:
-    d = ensure_db_layout(db)
-    cfg = default_backup_config()
-    section = None
-    for raw in d["backup_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1]
-            cfg.setdefault(section, {})
-        elif "=" in line and section:
-            k, v = line.split("=", 1)
-            cfg.setdefault(section, {})[k.strip()] = v.strip()
-    return cfg
-
-
-def cfg_value(cfg: dict[str, dict[str, str]], key: str, default: str = "") -> str:
-    for values in cfg.values():
-        if key in values:
-            return values[key]
-    return default
-
-
-def backup_directory(db: str, cfg: dict[str, dict[str, str]] | None = None, create: bool = True) -> pathlib.Path:
-    """Return the per-database backup directory, optionally on another filesystem.
-
-    A configured external path must already exist and reside on a different
-    filesystem from db_manage. This prevents a missing secondary disk from
-    silently becoming an ordinary directory on the primary disk.
-    """
-    d = dirs(db)
-    if cfg is None:
-        cfg = read_backup_config(db)
-    raw = cfg_value(cfg, "backup_storage_path", "").strip()
-    if not raw:
-        target = d["backups"]
-        if create:
-            target.mkdir(parents=True, exist_ok=True)
-        return target
-
-    base = pathlib.Path(raw).expanduser()
-    if not base.is_absolute():
-        raise ValueError("backup_storage_path must be an absolute directory on the secondary disk.")
-    try:
-        base = base.resolve(strict=True)
-    except OSError as exc:
-        raise RuntimeError(f"Configured backup storage is unavailable: {raw} ({exc}).") from exc
-    if not base.is_dir():
-        raise ValueError("backup_storage_path must point to an existing directory.")
-    try:
-        primary_device = ROOT.resolve().stat().st_dev
-        backup_device = base.stat().st_dev
-    except OSError as exc:
-        raise RuntimeError(f"Cannot verify backup storage filesystem: {exc}") from exc
-    if backup_device == primary_device:
-        raise ValueError("backup_storage_path must be on a different filesystem from the primary db_manage directory.")
-    if not os.access(base, os.W_OK | os.X_OK):
-        raise PermissionError(f"Backup storage directory is not writable: {base}")
-    target = base / valid_name(db, "database name")
-    if create:
-        target.mkdir(parents=True, exist_ok=True)
-        os.chmod(target, 0o700)
-    return target
-
-
-def validate_backup_storage_path(value: str) -> str:
-    value = value.strip()
-    if not value:
-        return ""
-    base = pathlib.Path(value).expanduser()
-    if not base.is_absolute():
-        raise ValueError("backup_storage_path must be an absolute path. Use an empty value to restore local storage.")
-    if not base.exists() or not base.is_dir():
-        raise ValueError("The selected backup_storage_path must already exist and be mounted.")
-    resolved = base.resolve(strict=True)
-    if resolved.stat().st_dev == ROOT.resolve().stat().st_dev:
-        raise ValueError("The selected directory is on the primary filesystem. Choose a directory on the secondary disk.")
-    if not os.access(resolved, os.W_OK | os.X_OK):
-        raise PermissionError(f"The selected directory is not writable: {resolved}")
-    return str(resolved)
-
-
-def migrate_backup_files(old_dir: pathlib.Path, new_dir: pathlib.Path) -> int:
-    """Copy existing backup archives/manifests to the newly selected store."""
-    if old_dir.resolve() == new_dir.resolve():
-        return 0
-    if not old_dir.is_dir():
-        return 0
-    new_dir.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for item in old_dir.iterdir():
-        if not item.is_file():
-            continue
-        destination = new_dir / item.name
-        if not destination.exists():
-            shutil.copy2(item, destination)
-            copied += 1
-    return copied
-
-
-def webhook_paths(db: str) -> dict[str, pathlib.Path]:
-    d = ensure_db_layout(db)
-    return {"webhooks": d["webhooks_cfg"], "secrets": d["webhook_secrets"],
-            "events": d["webhook_events"], "log": d["webhook_log"]}
-
-
 def _read_json_object(path: pathlib.Path) -> dict[str, Any]:
     try:
         value = json.loads(_read_secret_aware_bytes(path).decode("utf-8")) if path.exists() else {}
@@ -1587,433 +1384,6 @@ def _read_json_object(path: pathlib.Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Configuration file '{path}' must contain a JSON object.")
     return value
-
-
-def webhook_records(db: str) -> dict[str, dict[str, Any]]:
-    raw = _read_json_object(webhook_paths(db)["webhooks"])
-    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-
-
-def webhook_write_records(db: str, records: dict[str, dict[str, Any]]) -> None:
-    atomic_write_json(webhook_paths(db)["webhooks"], records, 0o600)
-
-
-def webhook_secret_records(db: str) -> dict[str, str]:
-    raw = _read_json_object(webhook_paths(db)["secrets"])
-    return {str(k): str(v) for k, v in raw.items()}
-
-
-def webhook_event_enabled(db: str, event: str) -> bool:
-    flags = _read_json_object(webhook_paths(db)["events"])
-    return str(flags.get(event, "true")).lower() == "true"
-
-
-def webhook_event_command(db: str, args: list[str]) -> None:
-    if len(args) != 2:
-        raise ValueError("Usage: webhook_events <event> <true|false>")
-    event, state = args[0], parse_bool(args[1])
-    if event not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", event) and event != "*":
-        raise ValueError(f"Webhook event '{event}' is not in the supported event catalog.")
-    path = webhook_paths(db)["events"]
-    flags = _read_json_object(path)
-    flags[event] = state
-    atomic_write_json(path, flags, 0o600)
-    cprint(f"Webhook event '{event}' set to '{state}'.")
-
-
-def webhook_selector_matches(selector: str, event: str, payload: dict[str, Any]) -> bool:
-    name, sep, table_filter = selector.partition(":")
-    if table_filter:
-        if str(payload.get("table", "")) != table_filter:
-            return False
-    if name == "*":
-        return True
-    if name.endswith(".*"):
-        return event.startswith(name[:-1])
-    return name == event
-
-
-def _append_webhook_log(db: str, entry: dict[str, Any]) -> None:
-    path = webhook_paths(db)["log"]
-    with _WEBHOOK_LOG_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-
-
-def _deliver_webhook(db: str, name: str, target: dict[str, Any], event: str,
-                     payload: dict[str, Any], delivery_id: str) -> None:
-    url = str(target.get("url", ""))
-    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
-                                 "event": event, "audit_event": "webhook.delivery_failed", "status_code": 0,
-                                 "latency_ms": 0, "error": "Webhook URL must use HTTP or HTTPS.",
-                                 "delivery_id": delivery_id})
-        return
-    paths = webhook_paths(db)
-    secret_id = str(target.get("secret", ""))
-    secret = webhook_secret_records(db).get(secret_id, "") if secret_id else ""
-    try:
-        payload = addon_transform_webhook_payload(db, name, target, event, payload)
-    except Exception:
-        pass
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest() if secret else ""
-    retries = max(0, min(3, int(target.get("retries", 1))))
-    timeout = max(1, min(30, int(target.get("timeout", 5))))
-    last_status = 0
-    last_error = ""
-    latency_ms = 0
-    for attempt in range(retries + 1):
-        started = time.monotonic()
-        req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": f"CustomDB-Manager/{APP_VERSION}",
-            "X-CustomDB-Event": event,
-            "X-CustomDB-Delivery": delivery_id,
-            "X-CustomDB-Signature": f"sha256={signature}" if signature else "",
-        })
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                last_status = int(response.status)
-                last_error = ""
-        except urllib.error.HTTPError as exc:
-            last_status = int(exc.code)
-            last_error = f"HTTP {exc.code}"
-        except Exception as exc:
-            last_status = 0
-            last_error = str(exc)
-        latency_ms = int((time.monotonic() - started) * 1000)
-        if 200 <= last_status < 300:
-            break
-        if last_status and last_status < 500:
-            break
-        if attempt < retries:
-            time.sleep(min(0.25 * (attempt + 1), 0.75))
-    delivery_event = "webhook.delivery_succeeded" if 200 <= last_status < 300 else "webhook.delivery_failed"
-    _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
-                             "event": event, "audit_event": delivery_event, "status_code": last_status,
-                             "latency_ms": latency_ms, "error": last_error, "delivery_id": delivery_id})
-
-
-def emit_webhook_event(db: str, event: str, data: dict[str, Any] | None = None, wait: bool = False) -> None:
-    if not db or db == "none":
-        return
-    try:
-        addon_payload = {"event": event, "database": db, "data": data or {}}
-        _addon_enqueue_worker_event(db, event, addon_payload)
-    except Exception:
-        pass
-    workers: list[tuple[subprocess.Popen, float]] = []
-    try:
-        paths = webhook_paths(db)
-        flags = _read_json_object(paths["events"])
-        group = event.split(".", 1)[0] + ".*" if "." in event else "*"
-        if str(flags.get("*", "true")).lower() != "true" or str(flags.get(group, "true")).lower() != "true" or str(flags.get(event, "true")).lower() != "true":
-            return
-        payload = {"event": event, "database": db,
-                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-                   "version": APP_VERSION, "data": data or {}}
-        for name, record in webhook_records(db).items():
-            if str(record.get("active", "false")).lower() != "true":
-                continue
-            subscriptions = record.get("events", ["*"])
-            if isinstance(subscriptions, str): subscriptions = [x.strip() for x in subscriptions.split(",") if x.strip()]
-            if not any(webhook_selector_matches(str(selector), event, payload.get("data", {})) for selector in subscriptions):
-                continue
-            delivery_id = uuid.uuid4().hex
-            payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            proc = subprocess.Popen(
-                ["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
-                 db, name, event, payload_json, delivery_id],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, cwd=str(pathlib.Path.cwd()),
-                env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True,
-            )
-            if wait:
-                timeout = max(2, min(125, int(record.get("timeout", 5)) * (int(record.get("retries", 1)) + 1) + 2))
-                workers.append((proc, float(timeout)))
-        for proc, timeout in workers:
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError): proc.terminate()
-                with contextlib.suppress(Exception): proc.wait(timeout=1)
-    except Exception:
-        return
-
-
-def webhook_secret_command(db: str, args: list[str]) -> None:
-    if not args or args[0].lower() == "list":
-        records = webhook_secret_records(db)
-        print(f"{CYAN}{BOLD}Webhook HMAC Secrets ({db}):{RESET}")
-        if not records: print("  (No signing secrets registered)")
-        for name, value in records.items():
-            fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-            print(f"  - {CYAN}{name}{RESET}: [hidden] (sha256:{fingerprint})")
-        return
-    action = args[0].lower()
-    if action == "add":
-        if len(args) > 2: raise ValueError("Usage: webhook_secret add [secret_id]")
-        records = webhook_secret_records(db)
-        value = getpass.getpass("Enter webhook HMAC signing secret: ").strip()
-        if len(value) < 16 or any(ch in value for ch in "\r\n\x00"):
-            raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
-        if value in records.values(): raise ValueError("This signing secret is already registered.")
-        name = args[1] if len(args) == 2 else ""
-        if name:
-            valid_name(name, "webhook secret identifier")
-            if name in records: raise FileExistsError(f"Webhook secret '{name}' already exists.")
-        else:
-            index = 1
-            while f"webhook_secret_{index}" in records: index += 1
-            name = f"webhook_secret_{index}"
-        records[name] = value
-        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
-        cprint(f"Webhook signing secret registered as '{name}'.")
-        cprint(f"Created parameters: id={name}, minimum_length=16, storage=per-database secrets, value=[hidden]", CYAN)
-        return
-    if action == "remove":
-        if len(args) != 2: raise ValueError("Usage: webhook_secret remove <secret_id>")
-        records = webhook_secret_records(db)
-        name = args[1]
-        if name not in records: raise FileNotFoundError("Webhook signing secret not found.")
-        if any(str(item.get("secret", "")) == name for item in webhook_records(db).values()):
-            raise ValueError("This secret is assigned to a webhook. Reassign or remove that webhook first.")
-        del records[name]
-        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
-        cprint(f"Webhook signing secret '{name}' removed successfully.")
-        return
-    raise ValueError("Usage: webhook_secret <add|remove|list> [secret_id]")
-
-
-def _validate_webhook_record(name: str, url: str, events: list[str], secret_id: str,
-                             retries: int = 1, timeout: int = 5) -> dict[str, Any]:
-    valid_name(name, "webhook name")
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("Webhook URL must be an absolute HTTP or HTTPS URL.")
-    if not events: events = ["*"]
-    for event in events:
-        pattern = event.partition(":")[0]
-        if pattern not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", pattern) and pattern != "*":
-            raise ValueError(f"Unsupported webhook event selector: {event}")
-        if ":" in event and (not event.partition(":")[2] or "/" in event.partition(":")[2]):
-            raise ValueError(f"Invalid table filter in webhook selector: {event}")
-    if not 0 <= int(retries) <= 3: raise ValueError("Webhook retries must be between 0 and 3.")
-    if not 1 <= int(timeout) <= 30: raise ValueError("Webhook timeout must be between 1 and 30 seconds.")
-    return {"url": url, "events": events, "active": "true", "secret": secret_id,
-            "retries": int(retries), "timeout": int(timeout),
-            "created_at": dt.datetime.now(dt.timezone.utc).isoformat()}
-
-
-def webhook_list(db: str, as_json: bool = False) -> None:
-    records = webhook_records(db)
-    if as_json:
-        print(json.dumps({"status": "success", "database": db, "webhooks": records}, ensure_ascii=False, indent=2))
-        return
-    print(f"{CYAN}{BOLD}Registered Webhooks ({db}):{RESET}")
-    if not records: print("  (No webhooks registered)")
-    for name, record in records.items():
-        print(f"  - {CYAN}{name}{RESET} -> Status: {GREEN if record.get('active') == 'true' else YELLOW}{record.get('active', 'false')}{RESET}, URL: {record.get('url', '')}, Events: {', '.join(record.get('events', []))}")
-
-
-def webhook_setup(db: str, args: list[str]) -> None:
-    if args:
-        if len(args) < 2: raise ValueError("Usage: webhook_setup <name> <url> [events] [secret] [--retries=N]")
-        name, url = args[0], args[1]
-        option_args = [x for x in args[2:] if x.startswith("--")]
-        value_args = [x for x in args[2:] if not x.startswith("--")]
-        events = [x for x in value_args[0].split(",") if x] if value_args else ["*"]
-        secret_id = value_args[1] if len(value_args) >= 2 else ""
-        retries = next((int(x.split("=", 1)[1]) for x in option_args if x.startswith("--retries=")), 1)
-        target = _validate_webhook_record(name, url, events, secret_id, retries)
-    else:
-        show_cli_banner()
-        print(f"{CYAN}{BOLD}      WEBHOOK SETUP FOR: {db}      {RESET}\n")
-        name = prompt_value("Enter Webhook Name")
-        url = prompt_value("Enter Destination URL")
-        events_text = prompt_value("Enter Events (comma-separated or *)", "*")
-        secret_value = getpass.getpass("HMAC signing secret (leave blank to skip): ").strip()
-        secret_id = ""
-        if secret_value:
-            if len(secret_value) < 16 or any(ch in secret_value for ch in "\r\n\x00"):
-                raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
-            secrets_store = webhook_secret_records(db)
-            secret_id = next((key for key, value in secrets_store.items() if hmac.compare_digest(value, secret_value)), "")
-            if not secret_id:
-                index = 1
-                while f"webhook_secret_{index}" in secrets_store: index += 1
-                secret_id = f"webhook_secret_{index}"
-                secrets_store[secret_id] = secret_value
-                atomic_write_json(webhook_paths(db)["secrets"], secrets_store, 0o600)
-        retries = int(prompt_value("Retry attempts (0-3)", "1"))
-        target = _validate_webhook_record(name, url, [x.strip() for x in events_text.split(",") if x.strip()], secret_id, retries)
-    records = webhook_records(db)
-    if name in records: raise FileExistsError(f"Webhook '{name}' already exists.")
-    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
-    records[name] = target
-    webhook_write_records(db, records)
-    cprint(f"Webhook '{name}' registered successfully.")
-    print(f"{CYAN}Created webhook parameters:{RESET}")
-    for key in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
-        value = target.get(key, "")
-        if key == "secret" and value: value = f"{value} [value hidden]"
-        print(f"  - {key}: {value}")
-
-
-def webhook_status(db: str, name: str) -> None:
-    record = webhook_records(db).get(name)
-    if record is None: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
-    print(f"{CYAN}{BOLD}Webhook Status: {name} ({db}){RESET}")
-    for key in ("url", "active", "events", "secret", "retries", "timeout", "created_at"):
-        value = record.get(key, "")
-        if key == "secret" and value: value = f"{value} (value hidden)"
-        print(f"  - {CYAN}{key}{RESET}: {value}")
-    print("  Recent deliveries:")
-    log_path = webhook_paths(db)["log"]
-    if log_path.exists():
-        entries = []
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]:
-            with contextlib.suppress(json.JSONDecodeError):
-                item = json.loads(line)
-                if item.get("webhook") == name: entries.append(item)
-        for item in entries[-10:]:
-            print(f"    - {item.get('time', '')} | {item.get('event', '')} | HTTP {item.get('status_code', 0)} | {item.get('latency_ms', 0)} ms | {item.get('error', '')}")
-        if not entries: print("    (No delivery history)")
-    else: print("    (No delivery history)")
-
-
-def webhook_configs(db: str, args: list[str]) -> None:
-    if not args: raise ValueError("Usage: webhook_configs <name> [key] [value]")
-    name = args[0]
-    records = webhook_records(db)
-    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
-    record = records[name]
-    if len(args) == 1:
-        print(f"{CYAN}{BOLD}Webhook Configuration ({name}):{RESET}")
-        for key, value in record.items():
-            shown = f"{value} (hidden)" if key == "secret" and value else value
-            print(f"  - {CYAN}{key}{RESET}: {shown}")
-        print("Use: webhook_configs <name> <url|events|active|secret|retries|timeout> <value>")
-        return
-    if len(args) == 2:
-        key = args[1]
-        if key not in record: raise ValueError(f"Webhook configuration key '{key}' does not exist.")
-        value = record[key]
-        if key == "secret" and value: value = f"{value} [value hidden]"
-        print(f"{key}={value}")
-        return
-    if len(args) != 3: raise ValueError("Usage: webhook_configs <name> <key> <value>")
-    key, value = args[1], args[2]
-    if key == "url":
-        parsed = urllib.parse.urlsplit(value)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc: raise ValueError("Webhook URL must use HTTP or HTTPS.")
-        record[key] = value
-    elif key == "events":
-        record[key] = [x.strip() for x in value.split(",") if x.strip()]
-        _validate_webhook_record(name, record["url"], record[key], str(record.get("secret", "")), int(record.get("retries", 1)))
-    elif key == "active": record[key] = parse_bool(value)
-    elif key == "secret":
-        if value and value not in webhook_secret_records(db): raise ValueError("The selected webhook HMAC secret is not registered.")
-        record[key] = value
-    elif key == "retries":
-        if not value.isdigit() or not 0 <= int(value) <= 3: raise ValueError("retries must be between 0 and 3.")
-        record[key] = int(value)
-    elif key == "timeout":
-        if not value.isdigit() or not 1 <= int(value) <= 30: raise ValueError("timeout must be between 1 and 30 seconds.")
-        record[key] = int(value)
-    else: raise ValueError("Supported keys: url, events, active, secret, retries, timeout.")
-    records[name] = record
-    webhook_write_records(db, records)
-    cprint(f"Webhook '{name}' configuration '{key}' updated successfully.")
-    print(f"{CYAN}Updated webhook parameters:{RESET}")
-    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
-        value = records[name].get(param, "")
-        if param == "secret" and value: value = f"{value} [value hidden]"
-        print(f"  - {param}: {value}")
-
-
-def webhook_edit(db: str, args: list[str]) -> None:
-    if len(args) >= 3:
-        webhook_configs(db, args)
-        return
-    if len(args) != 1: raise ValueError("Usage: webhook_edit <name>")
-    name = args[0]
-    records = webhook_records(db)
-    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
-    current = records[name]
-    show_cli_banner()
-    print(f"{CYAN}{BOLD}      EDIT WEBHOOK: {name}      {RESET}\n")
-    url = prompt_value("Destination URL", current.get("url", ""))
-    events = prompt_value("Events (comma-separated or *)", ",".join(current.get("events", ["*"])))
-    active = parse_bool(prompt_value("Active (true or false)", str(current.get("active", "true"))))
-    secret_id = prompt_value("HMAC Secret ID (optional)", str(current.get("secret", "")))
-    retries = int(prompt_value("Retry attempts (0-3)", str(current.get("retries", 1))))
-    replacement = _validate_webhook_record(name, url, [x.strip() for x in events.split(",") if x.strip()], secret_id, retries,
-                                           int(current.get("timeout", 5)))
-    replacement["active"] = active
-    replacement["created_at"] = current.get("created_at", replacement["created_at"])
-    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
-    records[name] = replacement
-    webhook_write_records(db, records)
-    cprint(f"Webhook '{name}' updated successfully.")
-    print(f"{CYAN}Updated webhook parameters:{RESET}")
-    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
-        value = records[name].get(param, "")
-        if param == "secret" and value: value = f"{value} [value hidden]"
-        print(f"  - {param}: {value}")
-
-
-def webhook_command(db: str, command: str, args: list[str]) -> None:
-    if command == "webhook_setup": webhook_setup(db, args); return
-    if command == "webhook_secret": webhook_secret_command(db, args); return
-    if command == "webhook_events": webhook_event_command(db, args); return
-    if command == "webhook_list": webhook_list(db); return
-    if command == "webhook_status":
-        if len(args) != 1: raise ValueError("Usage: webhook_status <name>")
-        webhook_status(db, args[0]); return
-    if command in ("webhook_start", "webhook_stop"):
-        if len(args) != 1: raise ValueError(f"Usage: {command} <name>")
-        records = webhook_records(db)
-        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
-        records[args[0]]["active"] = "true" if command == "webhook_start" else "false"
-        webhook_write_records(db, records)
-        cprint(f"Webhook '{args[0]}' {'activated' if command == 'webhook_start' else 'paused'} successfully.")
-        print(f"{CYAN}Updated parameters: name={args[0]}, active={records[args[0]]['active']}{RESET}")
-        return
-    if command == "webhook_delete":
-        if len(args) != 1: raise ValueError("Usage: webhook_delete <name>")
-        records = webhook_records(db)
-        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
-        del records[args[0]]
-        webhook_write_records(db, records)
-        cprint(f"Webhook '{args[0]}' deleted successfully.")
-        return
-    if command == "webhook_configs": webhook_configs(db, args); return
-    if command == "webhook_edit": webhook_edit(db, args); return
-    if command == "webhook_test":
-        if len(args) != 1: raise ValueError("Usage: webhook_test <name>")
-        record = webhook_records(db).get(args[0])
-        if record is None: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
-        target = dict(record)
-        target["active"] = "true"
-        payload = {"event": "webhook.ping", "database": db,
-                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-                   "version": APP_VERSION, "data": {"test": True, "webhook": args[0]}}
-        delivery_id = uuid.uuid4().hex
-        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
-                          db, args[0], "webhook.ping", payload_json, delivery_id],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, cwd=str(pathlib.Path.cwd()),
-                         env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True)
-        cprint(f"Test event queued for webhook '{args[0]}'.", CYAN)
-        return
-    raise ValueError(f"Unknown webhook command: {command}")
 
 
 def parse_interval(value: str) -> int:
@@ -2034,6 +1404,175 @@ def parse_bool(value: str) -> str:
         raise ValueError("Value must be 'true' or 'false'.")
     return v
 
+
+
+# ==========================================================================
+# Secret storage and encryption
+# ==========================================================================
+
+def _database_for_secret_path(path: pathlib.Path) -> str | None:
+    try:
+        relative = path.absolute().relative_to(DB_ROOT.absolute())
+        return relative.parts[0] if len(relative.parts) >= 2 else None
+    except (ValueError, OSError):
+        return None
+
+
+def _secret_master_path(db: str) -> pathlib.Path:
+    return dirs(db)["secrets"] / ".secrets_master.key"
+
+
+def _ensure_secret_master_key(db: str) -> pathlib.Path:
+    key_path = _secret_master_path(db)
+    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if key_path.is_symlink():
+        raise RuntimeError(f"The local secrets master key must not be a symbolic link: {key_path}")
+    if not key_path.exists():
+        d = dirs(db)
+        encrypted_state = False
+        for candidate in (d["keys_cfg"], d["secrets_env"], d["webhook_secrets"], d["connection_secrets"]):
+            if candidate.is_file() and candidate.read_bytes().startswith(_SECRET_FILE_PREFIX):
+                encrypted_state = True
+                break
+        if not encrypted_state:
+            for api_type in ("public", "secret"):
+                cfg = d["api"] / api_type / "api.cfg"
+                if cfg.is_file() and _SECRET_VALUE_PREFIX.encode("ascii") in cfg.read_bytes():
+                    encrypted_state = True
+                    break
+        if encrypted_state:
+            raise RuntimeError(
+                f"The master key for database '{db}' is missing. Encrypted secrets were left untouched; "
+                "restore the original secrets/.secrets_master.key from a secure external copy."
+            )
+        key_data = base64.urlsafe_b64encode(os.urandom(48)) + b"\n"
+        try:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(key_data)
+                stream.flush()
+                os.fsync(stream.fileno())
+    if not key_path.is_file():
+        raise RuntimeError(f"The local secrets master key is not a regular file: {key_path}")
+    os.chmod(key_path, 0o600)
+    if not key_path.read_bytes().strip():
+        raise RuntimeError(f"The local secrets master key is empty: {key_path}")
+    return key_path
+
+
+def _openssl_secret(payload: bytes, db: str, decrypt: bool = False) -> bytes:
+    key_path = _ensure_secret_master_key(db)
+    command = ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-a", "-A", "-pass", f"file:{key_path}"]
+    if decrypt:
+        command.insert(2, "-d")
+    try:
+        result = subprocess.run(command, input=payload, capture_output=True, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError("OpenSSL is required for database secret encryption.") from exc
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError("Local secret encryption/decryption failed" + (f": {message}" if message else "."))
+    return result.stdout
+
+
+def _is_whole_encrypted_secret(path: pathlib.Path) -> bool:
+    return path.name in _SECRET_FILE_NAMES and _database_for_secret_path(path) is not None
+
+
+def _encrypt_secret_file_bytes(path: pathlib.Path, payload: bytes) -> bytes:
+    if not _is_whole_encrypted_secret(path) or payload.startswith(_SECRET_FILE_PREFIX):
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    encrypted = _openssl_secret(payload, db)
+    return _SECRET_FILE_PREFIX + encrypted + b"\n"
+
+
+def _decrypt_secret_file_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
+    if not _is_whole_encrypted_secret(path):
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    if payload.startswith(_SECRET_FILE_PREFIX):
+        return _openssl_secret(payload[len(_SECRET_FILE_PREFIX):].strip(), db, decrypt=True)
+    if migrate:
+        atomic_write_bytes(path, payload, 0o600)
+    return payload
+
+
+def _encrypt_api_config_bytes(path: pathlib.Path, payload: bytes) -> bytes:
+    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    lines = payload.decode("utf-8", errors="strict").splitlines()
+    result = []
+    for line in lines:
+        if "=" not in line:
+            result.append(line)
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() in {"SecretKey1", "SecretKey2"} and value and not value.startswith(_SECRET_VALUE_PREFIX):
+            cipher = _openssl_secret(value.encode("utf-8"), db)
+            value = _SECRET_VALUE_PREFIX + base64.b64encode(cipher).decode("ascii")
+        result.append(f"{key}={value}")
+    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _decrypt_api_config_bytes(path: pathlib.Path, payload: bytes, migrate: bool = True) -> bytes:
+    if path.name != "api.cfg" or _database_for_secret_path(path) is None:
+        return payload
+    db = _database_for_secret_path(path)
+    assert db is not None
+    lines = payload.decode("utf-8", errors="replace").splitlines()
+    result = []
+    changed = False
+    for line in lines:
+        if "=" not in line:
+            result.append(line)
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() in {"SecretKey1", "SecretKey2"} and value.startswith(_SECRET_VALUE_PREFIX):
+            cipher = base64.b64decode(value[len(_SECRET_VALUE_PREFIX):], validate=True)
+            value = _openssl_secret(cipher, db, decrypt=True).decode("utf-8")
+        elif key.strip() in {"SecretKey1", "SecretKey2"} and value:
+            changed = True
+        result.append(f"{key}={value}")
+    if changed and migrate:
+        atomic_write_bytes(path, payload, 0o600)
+    return ("\n".join(result) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _read_secret_aware_bytes(path: pathlib.Path) -> bytes:
+    payload = path.read_bytes()
+    if _is_whole_encrypted_secret(path):
+        return _decrypt_secret_file_bytes(path, payload)
+    if path.name == "api.cfg" and _database_for_secret_path(path) is not None:
+        decoded = _decrypt_api_config_bytes(path, payload)
+        if decoded != payload:
+            return decoded
+        return decoded
+    return payload
+
+
+def key_file(db: str, name: str) -> pathlib.Path:
+    return ensure_db_layout(db)["secrets"] / name
+
+
+def ensure_secret_file(path: pathlib.Path) -> bytes:
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(os.urandom(32)); os.chmod(path, 0o600)
+    return path.read_bytes()
+
+
+
+# ==========================================================================
+# API keys
+# ==========================================================================
 
 def key_records(db: str) -> list[tuple[str, str]]:
     d = ensure_db_layout(db)
@@ -2077,6 +1616,31 @@ def show_keys(db: str) -> None:
     for name, value in records:
         fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
         print(f"  - {CYAN}{name}{RESET}: [hidden] (sha256:{fingerprint})")
+
+
+
+# ==========================================================================
+# HTTP API server and API configuration
+# ==========================================================================
+
+def write_api_server_stub(db: str, api_type: str, api_dir: pathlib.Path) -> None:
+    path = api_dir / "server.py"
+    content = (
+        "#!/usr/bin/env bash\n"
+        "# DB_MANAGER_EXT_SERVER_STUB\n"
+        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --serve {shlex.quote(db)} {shlex.quote(api_type)}\n"
+    )
+    atomic_write_text(path, content, 0o700)
+
+
+def write_backup_server_stub(db: str, secrets_dir: pathlib.Path) -> None:
+    path = secrets_dir / "backup_server.py"
+    content = (
+        "#!/usr/bin/env bash\n"
+        "# DB_MANAGER_EXT_BACKUP_STUB\n"
+        f"exec bash {shlex.quote(str(SHELL_SCRIPT))} --db-manager-internal --worker {shlex.quote(db)} \"$1\" \"${{2:-300}}\"\n"
+    )
+    atomic_write_text(path, content, 0o700)
 
 
 def api_cfg_path(db: str, api_type: str) -> pathlib.Path:
@@ -2898,284 +2462,6 @@ ul {{ list-style-type: none; padding: 0; }} li {{ background: #334155; margin: 8
     server.serve_forever()
 
 
-def process_meta_path(pid_file: pathlib.Path) -> pathlib.Path:
-    return pid_file.with_name(pid_file.name + ".meta.json")
-
-
-def read_proc_stat(pid: int) -> dict[str, int] | None:
-    try:
-        raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        close = raw.rfind(")")
-        fields = raw[close + 2:].split()
-        return {"ppid": int(fields[1]), "pgid": int(fields[2]), "start_ticks": int(fields[19])}
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def proc_cmdline(pid: int) -> list[str]:
-    try:
-        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
-        return [x.decode("utf-8", errors="replace") for x in raw.split(b"\0") if x]
-    except OSError:
-        return []
-
-
-def process_token_pids(token: str) -> list[int]:
-    """Find every live process carrying this service's unique token.
-
-    Unlike killing only the Bash PID, this also finds the embedded Python
-    interpreter and terminal shells even when a desktop terminal reparents
-    them into a different process group.
-    """
-    if not token:
-        return []
-    expected = f"DBM_PROCESS_TOKEN={token}".encode()
-    found: list[int] = []
-    try:
-        entries = list(pathlib.Path("/proc").iterdir())
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            env = (entry / "environ").read_bytes().split(b"\0")
-            if expected in env:
-                found.append(int(entry.name))
-        except (OSError, ValueError):
-            continue
-    return found
-
-
-def process_group_has_token(pgid: int, token: str) -> bool:
-    return any((info := read_proc_stat(pid)) and info["pgid"] == pgid
-               for pid in process_token_pids(token))
-
-
-def pid_value(pid_file: pathlib.Path) -> int | None:
-    try:
-        raw = pid_file.read_text(encoding="utf-8").strip()
-        if raw.startswith("{"):
-            raw = str(json.loads(raw).get("pid", ""))
-        return int(raw)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None
-
-
-def write_managed_pid(pid_file: pathlib.Path, proc: subprocess.Popen, token: str, role: str) -> None:
-    info = read_proc_stat(proc.pid)
-    if not info:
-        raise RuntimeError(f"Could not read process identity for PID {proc.pid}.")
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(pid_file, f"{proc.pid}\n", 0o600)
-    meta = {
-        "pid": proc.pid,
-        "pgid": info["pgid"],
-        "start_ticks": info["start_ticks"],
-        "token": token,
-        "role": role,
-        "script": str(SHELL_SCRIPT),
-    }
-    meta_path = process_meta_path(pid_file)
-    atomic_write_text(meta_path, json.dumps(meta, indent=2) + "\n", 0o600)
-    os.chmod(pid_file, 0o600)
-    os.chmod(meta_path, 0o600)
-
-
-def remove_managed_pid(pid_file: pathlib.Path, token: str | None = None) -> None:
-    meta_path = process_meta_path(pid_file)
-    if token and meta_path.exists():
-        try:
-            if json.loads(meta_path.read_text(encoding="utf-8")).get("token") != token:
-                return
-        except Exception:
-            return
-    with contextlib.suppress(FileNotFoundError): pid_file.unlink()
-    with contextlib.suppress(FileNotFoundError): meta_path.unlink()
-
-
-def _is_embedded_manager_script(candidate: str) -> bool:
-    try:
-        path = pathlib.Path(candidate)
-        if not path.is_file() or path.suffix.lower() != ".sh":
-            return False
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        return "#__DBM_PYTHON_BEGIN__" in content and "--db-manager-internal" in content
-    except OSError:
-        return False
-
-
-def legacy_managed_command(pid: int, pid_file: pathlib.Path) -> bool:
-    """Identify this application's older PID-file formats without trusting PID alone."""
-    cmd = proc_cmdline(pid)
-    if not cmd:
-        return False
-    if pid_file.name == "api.pid":
-        api_type = pid_file.parent.name
-        db = pid_file.parents[2].name
-        # Previous unified editions ran `bash <manager.sh> --db-manager-internal --serve ...`.
-        embedded = any(_is_embedded_manager_script(item) for item in cmd)
-        if embedded and "--db-manager-internal" in cmd and "--serve" in cmd:
-            return db in cmd and api_type in cmd
-        # Earlier editions ran Python directly from the database's server.py.
-        legacy_server = str(pid_file.parent / "server.py")
-        return legacy_server in cmd and "server.py" in " ".join(cmd)
-    if pid_file.name.startswith("backup_") and pid_file.name.endswith(".pid"):
-        func = pid_file.name[len("backup_"):-len(".pid")]
-        embedded = any(_is_embedded_manager_script(item) for item in cmd)
-        if embedded and "--db-manager-internal" in cmd and "--worker" in cmd:
-            # Database-scoped worker PID files carry the database in their path.
-            if pid_file.parent.parent.name == "secrets" and pid_file.parent.parent.parent.name == "database":
-                db = pid_file.parent.parent.parent.name
-                return db in cmd and func in cmd
-            # Old global workers had no database-scoped folder; match function and script.
-            return func in cmd
-        # The initial manager launched the generated backup_server.py directly.
-        legacy_worker = str(pid_file.parent / "backup_server.py")
-        return legacy_worker in cmd and func in cmd
-    return False
-
-
-def process_alive(pid_file: pathlib.Path) -> bool:
-    if not pid_file.exists():
-        return False
-    pid = pid_value(pid_file)
-    if pid is None:
-        remove_managed_pid(pid_file)
-        return False
-    meta_path = process_meta_path(pid_file)
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            pgid = int(meta.get("pgid", pid))
-            token = str(meta.get("token", ""))
-            if token and process_token_pids(token):
-                return True
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            pass
-        remove_managed_pid(pid_file)
-        return False
-    # Compatibility for PIDs created by previous versions: only treat a PID
-    # as ours when its command line identifies this exact embedded service.
-    return bool(read_proc_stat(pid) and legacy_managed_command(pid, pid_file))
-
-
-def process_tree(root_pid: int) -> list[int]:
-    """Return descendants of root_pid (children first) using /proc PPID data."""
-    ppid_map: dict[int, list[int]] = {}
-    try:
-        entries = pathlib.Path("/proc").iterdir()
-        for entry in entries:
-            if entry.name.isdigit():
-                info = read_proc_stat(int(entry.name))
-                if info:
-                    ppid_map.setdefault(info["ppid"], []).append(int(entry.name))
-    except OSError:
-        return [root_pid]
-    ordered: list[int] = []
-    stack = [(root_pid, False)]
-    seen: set[int] = set()
-    while stack:
-        pid, visited = stack.pop()
-        if visited:
-            ordered.append(pid)
-            continue
-        if pid in seen:
-            continue
-        seen.add(pid)
-        stack.append((pid, True))
-        for child in ppid_map.get(pid, []):
-            stack.append((child, False))
-    return ordered
-
-
-def stop_pid_file(pid_file: pathlib.Path) -> bool:
-    if not pid_file.exists() and not process_meta_path(pid_file).exists():
-        return False
-    pid = pid_value(pid_file)
-    meta_path = process_meta_path(pid_file)
-    stopped = False
-    meta = {}
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-    token = str(meta.get("token", ""))
-    pgid = int(meta.get("pgid", pid or -1)) if str(meta.get("pgid", pid or -1)).lstrip("-").isdigit() else -1
-
-    # Current managed daemons get a unique environment token and a dedicated
-    # process group. Killing the group always terminates the Bash wrapper, the
-    # embedded Python interpreter and any subprocesses it spawned.
-    managed_pids = process_token_pids(token) if token else []
-    if token and managed_pids:
-        # Signal each token-owned process, not merely the recorded Bash PID or
-        # its process group. This also handles GUI terminal clients that reparent
-        # their visible shell into another session/process group.
-        for managed_pid in managed_pids:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(managed_pid, signal.SIGTERM)
-        deadline = time.monotonic() + 2.5
-        while time.monotonic() < deadline and process_token_pids(token):
-            time.sleep(0.1)
-        for managed_pid in process_token_pids(token):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(managed_pid, signal.SIGKILL)
-        stopped = True
-    elif pid and read_proc_stat(pid) and legacy_managed_command(pid, pid_file):
-        info = read_proc_stat(pid) or {}
-        group = info.get("pgid", -1)
-        if group == pid:
-            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGTERM)
-            time.sleep(0.25)
-            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGKILL)
-        else:
-            # Old workers could share the terminal's process group. Never kill
-            # that group; terminate only the identified service's process tree.
-            tree = process_tree(pid)
-            for child in tree:
-                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGTERM)
-            time.sleep(0.25)
-            for child in tree:
-                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGKILL)
-        stopped = True
-    else:
-        # Handle the narrow upgrade case where the old Bash parent died but its
-        # child Python server remains in the old dedicated process group.
-        remaining = process_token_pids(token) if token else []
-        if remaining:
-            for managed_pid in remaining:
-                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGTERM)
-            time.sleep(0.25)
-            for managed_pid in process_token_pids(token):
-                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGKILL)
-            stopped = True
-
-    remove_managed_pid(pid_file)
-    return stopped or pid is not None
-
-
-def process_env(token: str) -> dict[str, str]:
-    env = os.environ.copy()
-    env["DB_MANAGER_SCRIPT"] = str(SHELL_SCRIPT)
-    env["DBM_PROCESS_TOKEN"] = token
-    return env
-
-
-def stop_backup_worker(db: str, func: str) -> bool:
-    d = dirs(db)
-    worker_stopped = stop_pid_file(d["secrets"] / f"backup_{func}.pid")
-    viewer_stopped = stop_pid_file(d["secrets"] / f"backup_{func}_viewer.pid")
-    return worker_stopped or viewer_stopped
-
-
-def parse_args(raw: str) -> list[str]:
-    # '&' is retained as a legacy separator; normal whitespace is also accepted.
-    raw = raw.replace("&", " ")
-    try: return shlex.split(raw)
-    except ValueError: return raw.split()
-
-
 def check_api_port_available(db: str, api_type: str, address: str, port: int) -> None:
     if DB_ROOT.exists():
         for base in DB_ROOT.iterdir():
@@ -3188,45 +2474,315 @@ def check_api_port_available(db: str, api_type: str, address: str, port: int) ->
                     raise ValueError(f"Address '{address}' and port {port} are already configured for database '{base.name}' API '{kind}'.")
 
 
-def prompt_value(label: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
-    value = input(f"{label}{suffix}: ").strip()
-    return value or default
+def api_setup(db: str, api_type: str) -> None:
+    ensure_db_layout(db)
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      API SETUP ({api_type.upper()}) FOR: {db}      {RESET}\n")
+    name = prompt_value("Enter API Name", "api")
+    if not name.strip(): raise ValueError("API name is required.")
+    protocol = prompt_value("Enter Protocol (http or https)", "http").lower()
+    if protocol not in ("http", "https"): raise ValueError("Protocol must be http or https.")
+    address = prompt_value("Enter API Address", "localhost")
+    port_text = prompt_value("Enter API Port", "8080")
+    if not port_text.isdigit() or not (1 <= int(port_text) <= 65535): raise ValueError("Port must be between 1 and 65535.")
+    port = int(port_text)
+    check_api_port_available(db, api_type, address, port)
+    debug = prompt_value("Enter API Debug (true or false)", "true").lower()
+    if debug not in ("true", "false"): raise ValueError("API Debug must be true or false.")
+    allow_query_key = prompt_value("Allow query-string key authentication (true or false)", "false").lower()
+    if allow_query_key not in ("true", "false"): raise ValueError("Allow query key must be true or false.")
+    read_only = "false"
+    if api_type == "public":
+        read_only = prompt_value("Public API read-only mode (true or false)", "false").lower()
+        if read_only not in ("true", "false"): raise ValueError("Read-only mode must be true or false.")
+    remote_access = prompt_value("Allow automated remote database access (true or false)", "false").lower()
+    if remote_access not in ("true", "false"): raise ValueError("Remote access must be true or false.")
+    if remote_access == "true" and protocol != "https":
+        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
+    show_keys(db)
+    key1 = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
+    key2 = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
+    if not key1 or not key2: raise ValueError("Both secret keys are required.")
+    if any(ch in key1 + key2 for ch in "\n=/\r"): raise ValueError("API keys cannot contain '/', '=' or line breaks.")
+    if hmac.compare_digest(key1, key2): raise ValueError("The two API keys must be different.")
+    register_key(db, key1); register_key(db, key2)
+    cfg_path = api_cfg_path(db, api_type)
+    was_running = process_alive(cfg_path.parent / "api.pid")
+    if was_running: stop_pid_file(cfg_path.parent / "api.pid")
+    cfg = {"Name": name, "Protocol": protocol, "Address": address, "Port": str(port),
+           "ApiDebug": debug, "AllowQueryKey": allow_query_key, "ReadOnly": read_only,
+           "RemoteAccess": remote_access, "SecretKey1": key1, "SecretKey2": key2}
+    write_kv(cfg_path, cfg, 0o600)
+    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=True)
+    if was_running: api_start(db, api_type)
+    cprint(f"API ({api_type}) setup completed successfully with two secret keys.")
+    if auth_file:
+        cprint("==================================================", CYAN)
+        cprint("REMOTE ACCESS AUTHORIZATION GENERATED", CYAN)
+        cprint(f"CDBM file: {auth_file}", CYAN)
+        cprint("Transfer this file to the source database secrets/ directory and run conn_setup.", YELLOW)
+        cprint("==================================================", CYAN)
+    cprint(f"Base path: {protocol}://{address}:{port}{api_prefix(cfg)}/", CYAN)
 
 
-CDBM_FORMAT = "custom-db-manager-remote-auth"
-CDBM_FORMAT_VERSION = 1
-REMOTE_SCOPES = ["database.read", "database.write", "schema.write", "backup.manage", "data.import_export",
-                 "webhook.manage", "api.manage", "system.process.read"]
-REMOTE_COMMANDS = {
-    "describe", "dump_db", "show_tables", "show_columns", "search", "index", "rename_table",
-    "create_column", "drop_column", "rename_column", "update", "import", "export", "backup", "backups",
-    "backup_restore", "backup_delete", "backup_schedule", "backup_configs", "api_status", "api_start",
-    "webhook_list", "webhook_status", "webhook_start", "webhook_stop", "webhook_delete", "webhook_test",
-    "webhook_configs", "webhook_events", "create_table", "drop_table", "select_from", "insert_into",
-    "delete_from", "delete_record", "create_dir", "drop_dir", "move_dir", "rename_dir", "show_dir", "config_dir",
-    "create_file", "drop_file", "move_file", "rename_file", "show_files", "edit_file", "config_files"
-}
-REMOTE_COMMAND_SCOPES = {
-    "describe": "database.read", "dump_db": "database.read", "show_tables": "database.read",
-    "show_columns": "database.read", "search": "database.read", "select_from": "database.read",
-    "index": "database.read", "create_table": "schema.write", "drop_table": "schema.write",
-    "rename_table": "schema.write", "create_column": "schema.write", "drop_column": "schema.write",
-    "rename_column": "schema.write", "insert_into": "database.write", "update": "database.write",
-    "delete_from": "database.write", "delete_record": "database.write", "backup": "backup.manage",
-    "backups": "backup.manage", "backup_restore": "backup.manage", "backup_delete": "backup.manage",
-    "backup_schedule": "backup.manage", "backup_configs": "backup.manage", "import": "data.import_export",
-    "export": "data.import_export", "api_status": "api.manage", "api_start": "api.manage",
-    "webhook_list": "webhook.manage", "webhook_status": "webhook.manage", "webhook_start": "webhook.manage",
-    "webhook_stop": "webhook.manage", "webhook_delete": "webhook.manage", "webhook_test": "webhook.manage",
-    "webhook_configs": "webhook.manage", "webhook_events": "webhook.manage",
-    "create_dir": "database.write", "drop_dir": "database.write", "move_dir": "database.write",
-    "rename_dir": "database.write", "show_dir": "database.read", "config_dir": "database.write",
-    "create_file": "database.write", "drop_file": "database.write", "move_file": "database.write",
-    "rename_file": "database.write", "show_files": "database.read", "edit_file": "database.write",
-    "config_files": "database.write"
-}
+def api_edit(db: str, api_type: str) -> None:
+    show_cli_banner()
+    path = api_cfg_path(db, api_type)
+    cfg = read_kv(path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    cfg["Name"] = prompt_value("Enter new Name", cfg.get("Name", "api"))
+    cfg["Protocol"] = prompt_value("Enter new Protocol", cfg.get("Protocol", "http")).lower()
+    if cfg["Protocol"] not in ("http", "https"): raise ValueError("Protocol must be http or https.")
+    cfg["Address"] = prompt_value("Enter new Address", cfg.get("Address", "localhost"))
+    port = prompt_value("Enter new Port", cfg.get("Port", "8080"))
+    if not port.isdigit() or not (1 <= int(port) <= 65535): raise ValueError("Invalid port.")
+    check_api_port_available(db, api_type, cfg["Address"], int(port))
+    cfg["Port"] = port
+    cfg["ApiDebug"] = prompt_value("Enter new API Debug", cfg.get("ApiDebug", "true")).lower()
+    if cfg["ApiDebug"] not in ("true", "false"): raise ValueError("API Debug must be true or false.")
+    cfg["AllowQueryKey"] = prompt_value("Allow query-string key authentication", cfg.get("AllowQueryKey", "false")).lower()
+    if cfg["AllowQueryKey"] not in ("true", "false"): raise ValueError("AllowQueryKey must be true or false.")
+    if api_type == "public":
+        cfg["ReadOnly"] = prompt_value("Public API read-only mode", cfg.get("ReadOnly", "false")).lower()
+        if cfg["ReadOnly"] not in ("true", "false"): raise ValueError("ReadOnly must be true or false.")
+    cfg["RemoteAccess"] = prompt_value("Allow automated remote database access", cfg.get("RemoteAccess", "false")).lower()
+    if cfg["RemoteAccess"] not in ("true", "false"): raise ValueError("RemoteAccess must be true or false.")
+    if cfg["RemoteAccess"] == "true" and cfg["Protocol"] != "https":
+        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
+    show_keys(db)
+    cfg["SecretKey1"] = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
+    cfg["SecretKey2"] = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
+    if not cfg["SecretKey1"] or not cfg["SecretKey2"] or hmac.compare_digest(cfg["SecretKey1"], cfg["SecretKey2"]):
+        raise ValueError("Two different, non-empty secret keys are required.")
+    if any(ch in cfg["SecretKey1"] + cfg["SecretKey2"] for ch in "\n=/\r"):
+        raise ValueError("API keys cannot contain '/', '=' or line breaks.")
+    register_key(db, cfg["SecretKey1"]); register_key(db, cfg["SecretKey2"])
+    was_running = process_alive(path.parent / "api.pid")
+    if was_running: stop_pid_file(path.parent / "api.pid")
+    write_kv(path, cfg, 0o600)
+    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=False)
+    if was_running: api_start(db, api_type)
+    cprint("API configuration updated successfully.")
+    if auth_file:
+        cprint(f"CDBM authorization file: {auth_file}", CYAN)
+    elif cfg.get("RemoteAccess", "false").lower() != "true":
+        cprint("Automated remote access is disabled and any previous CDBM authorization has been revoked.", YELLOW)
 
+
+def api_start(db: str, api_type: str) -> None:
+    d = ensure_db_layout(db)
+    cfg_path = api_cfg_path(db, api_type)
+    cfg = read_kv(cfg_path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured. Run api_setup {api_type} first.")
+    api_pair(db, api_type)
+    api_dir = cfg_path.parent
+    pid_file = api_dir / "api.pid"
+    if process_alive(pid_file): raise ValueError(f"API ({api_type}) is already running (PID {pid_value(pid_file)}).")
+    address = cfg.get("Address", "localhost")
+    port = int(cfg.get("Port", "8080"))
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try: s.bind((address, port))
+        except OSError as exc: raise ValueError(f"Address '{address}' and port {port} are unavailable: {exc}")
+    log = (api_dir / "server.log").open("ab")
+    token = uuid.uuid4().hex
+    proc = subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--serve", db, api_type],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True, cwd=pathlib.Path.cwd(), env=process_env(token), close_fds=True)
+    time.sleep(0.35)
+    if proc.poll() is not None:
+        log.close()
+        raise RuntimeError(f"API failed to start. Check {api_dir / 'server.log'}.")
+    write_managed_pid(pid_file, proc, token, f"api:{db}:{api_type}")
+    log.close()
+    cprint(f"API ({api_type}) server started successfully on port {port} (PID: {proc.pid})!")
+    cprint(f"URL: {cfg.get('Protocol', 'http')}://{address}:{port}{api_prefix(cfg)}/", CYAN)
+    cprint("Authentication: Authorization: Bearer <key1>/<key2>", CYAN)
+
+
+def api_status(db: str, api_type: str) -> None:
+    path = api_cfg_path(db, api_type)
+    cfg = read_kv(path)
+    pid = path.parent / "api.pid"
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    running = process_alive(pid)
+    print(f"{CYAN}{BOLD}=================================================={RESET}")
+    print(f"{CYAN}{BOLD}       API SERVER STATUS ({api_type.upper()})       {RESET}")
+    print(f"{CYAN}{BOLD}=================================================={RESET}")
+    for label, value in (("Name", cfg.get("Name", "")), ("Type", api_type.upper()),
+                         ("Status", "Running" if running else "Stopped"),
+                         ("PID", str(pid_value(pid)) if running else "-"),
+                         ("Protocol", cfg.get("Protocol", "http")), ("Address", cfg.get("Address", "localhost")),
+                         ("Port", cfg.get("Port", "8080")), ("Base Path", api_prefix(cfg)),
+                         ("Debug", cfg.get("ApiDebug", "true")),
+                         ("Allow Query Key", cfg.get("AllowQueryKey", "false")),
+                         ("Read Only", cfg.get("ReadOnly", "false")),
+                         ("Remote Access", cfg.get("RemoteAccess", "false"))):
+        print(f"  {BOLD}{label + ':':<15}{RESET} {GREEN if label == 'Status' and running else YELLOW}{value}{RESET}")
+    print(f"{CYAN}=================================================={RESET}")
+
+
+def api_request(db: str, args: list[str]) -> None:
+    insecure = "--insecure" in args
+    args = [item for item in args if item != "--insecure"]
+    if len(args) < 2: raise ValueError("Usage: api_request <public|secret> <endpoint> [--insecure]")
+    api_type = args[0]
+    cfg_path = api_cfg_path(db, api_type)
+    cfg = read_kv(cfg_path)
+    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
+    pid_file = cfg_path.parent / "api.pid"
+    if not process_alive(pid_file): raise ValueError(f"API ({api_type}) is not running.")
+    key1, key2 = api_pair(db, api_type)
+    endpoint = " ".join(args[1:]).strip().lstrip("/").replace(" ", "/")
+    protocol = cfg.get("Protocol", "http").lower()
+    address = cfg.get("Address", "localhost")
+    port = cfg.get("Port", "8080")
+    local_cert = cfg_path.parent / "server.crt"
+    request_host = address
+    if protocol == "https" and not insecure and address in {"127.0.0.1", "::1"} and local_cert.is_file():
+        request_host = "localhost"
+    base = f"{protocol}://{request_host}:{port}{api_prefix(cfg)}"
+    key_value = urllib.parse.quote(key1, safe="") + "/" + urllib.parse.quote(key2, safe="")
+    url = f"{base}/{endpoint}/" if endpoint else f"{base}/"
+    command = ["curl", "-sS", "--max-time", "10", "-H", f"Authorization: Bearer {key_value}"]
+    if protocol == "https":
+        if insecure:
+            command.append("--insecure")
+        elif request_host == "localhost" and local_cert.is_file():
+            command.extend(["--cacert", str(local_cert)])
+    command.append(url)
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "API request failed.")
+    print(result.stdout)
+
+
+def api_key_command(db: str, args: list[str]) -> None:
+    if not args or args[0] == "list":
+        show_keys(db); return
+    action = args[0].lower()
+    if action == "add":
+        if len(args) != 2: raise ValueError("Usage: api_key add <key>")
+        value = args[1]
+        if not value or any(ch in value for ch in "\n=/") or "\r" in value: raise ValueError("Invalid key value. Keys cannot contain '/', '=' or line breaks.")
+        records = key_records(db)
+        if any(value == v for _, v in records): raise ValueError("This secret key already exists.")
+        idx = 1
+        names = {k for k, _ in records}
+        while f"secret_key_{idx}" in names: idx += 1
+        records.append((f"secret_key_{idx}", value)); write_key_records(db, records)
+        cprint(f"Secret key added successfully as secret_key_{idx}.")
+    elif action == "remove":
+        if len(args) != 2: raise ValueError("Usage: api_key remove <key|secret_key_N>")
+        target = args[1]
+        records = key_records(db)
+        match = next(((k, v) for k, v in records if k == target or v == target), None)
+        if match:
+            for api_type in ("public", "secret"):
+                api_cfg = read_kv(api_cfg_path(db, api_type))
+                if match[1] in (api_cfg.get("SecretKey1"), api_cfg.get("SecretKey2")):
+                    raise ValueError(f"Key '{target}' is currently used by API '{api_type}'. Edit/delete that API configuration first.")
+        new = [(k, v) for k, v in records if k != target and v != target]
+        if len(new) == len(records): raise ValueError(f"Secret key '{target}' was not found.")
+        write_key_records(db, new); cprint(f"Secret key '{target}' removed successfully.")
+    else:
+        raise ValueError("Usage: api_key <add|remove|list> <key>")
+
+
+def running_api_types(db: str) -> list[str]:
+    result = []
+    for kind in ("public", "secret"):
+        if process_alive(db_dir(db) / "api" / kind / "api.pid"): result.append(kind)
+    return result
+
+
+def api_append_record(db: str, table: str, values: Any) -> list[str]:
+    """Append an API record under one cross-thread/process critical section.
+
+    The schema read, mapping validation, ID allocation, shard generation and
+    manifest publication happen while the same table lock is held. The storage
+    generation and manifest are written atomically by _commit_rows_unlocked().
+    """
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, _, _ = _read_table_unlocked(folder)
+        if isinstance(values, dict):
+            mapping = {str(k): v for k, v in values.items()}
+        elif isinstance(values, list):
+            start = 1 if cols and cols[0] == "id" else 0
+            mapping = {cols[start + i]: value for i, value in enumerate(values)
+                       if start + i < len(cols)}
+        else:
+            raw = clean_cell_value(values)
+            parts = raw.split("|")
+            start = 1 if cols and cols[0] == "id" else 0
+            mapping = {cols[start + i]: value for i, value in enumerate(parts)
+                       if start + i < len(cols)}
+
+        col_mapping: dict[int, str] = {}
+        for column, value in mapping.items():
+            if column not in cols:
+                raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
+            if column == "id":
+                raise ValueError("The primary id column is generated automatically.")
+            col_mapping[cols.index(column)] = clean_cell_value(value)
+        if not col_mapping:
+            raise ValueError("No valid column values were provided.")
+        return _append_mapping_unlocked(folder, cols, col_mapping)
+
+
+def api_delete_record(db: str, table: str, target: str) -> int:
+    """Delete matching API record(s) with flock + atomic manifest publication."""
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        remaining = [row for row in rows
+                     if json.dumps(row, ensure_ascii=False) != target and " ".join(row) != target]
+        removed = len(rows) - len(remaining)
+        if removed:
+            _commit_rows_unlocked(folder, cols, remaining)
+        return removed
+
+
+def api_permissions_command(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    path = d["api"] / "public" / "permissions.cfg"
+    defaults = {"show_tables": "false", "dump_db": "false", "select_from": "false", "insert_into": "false",
+                "create_table": "false", "drop_table": "false", "delete_from": "false", "delete_record": "false",
+                "create_column": "false", "drop_column": "false", "show_columns": "false", "rename_column": "false",
+                "update": "false", "rename_table": "false", "show_columns": "false", "search": "false", "index": "false",
+                "import": "false", "export": "false", "backup": "false", "backups": "false", "backup_restore": "false",
+                "backup_delete": "false", "backup_schedule": "false", "backup_configs": "false", "api_status": "false",
+                "api_start": "false", "api_stop": "false", "api_delete": "false", "api_setup": "false", "api_edit": "false",
+                "api_permissions": "false", "api_key": "false", "webhook_setup": "false",
+                "webhook_status": "false", "webhook_start": "false", "webhook_stop": "false", "webhook_delete": "false",
+                "webhook_configs": "false", "webhook_test": "false", "webhook_edit": "false", "webhook_events": "false",
+                "webhook_secret": "false", "system_process": "false", "describe": "false", "webhook_list": "false",
+                "create_dir": "false", "drop_dir": "false", "move_dir": "false", "rename_dir": "false",
+                "show_dir": "false", "config_dir": "false", "create_file": "false", "drop_file": "false",
+                "move_file": "false", "rename_file": "false", "show_files": "false", "edit_file": "false",
+                "config_files": "false"}
+    current = defaults.copy(); current.update(read_kv(path))
+    if not args:
+        print(f"{CYAN}{BOLD}Public API Permissions for '{db}':{RESET}")
+        for key, val in current.items(): print(f"  - {CYAN}{key}{RESET}: {YELLOW}{val}{RESET}")
+        return
+    if len(args) != 2: raise ValueError("Usage: api_permissions <permission> <true|false>")
+    name, value = args
+    if name not in defaults: raise ValueError(f"Permission '{name}' does not exist.")
+    current[name] = parse_bool(value)
+    write_kv(path, current, 0o600)
+    cprint(f"Permission '{name}' updated successfully to '{value}'.")
+
+
+
+# ==========================================================================
+# External connections and remote access (.cdbm exchange)
+# ==========================================================================
 
 def remote_command_scope(command: str, args: list[str]) -> str:
     scope = REMOTE_COMMAND_SCOPES.get(command, "")
@@ -3679,219 +3235,566 @@ def connection_execute(db: str, name: str, command: str, args: list[str]) -> int
         raise
 
 
-def api_setup(db: str, api_type: str) -> None:
-    ensure_db_layout(db)
-    show_cli_banner()
-    print(f"{CYAN}{BOLD}      API SETUP ({api_type.upper()}) FOR: {db}      {RESET}\n")
-    name = prompt_value("Enter API Name", "api")
-    if not name.strip(): raise ValueError("API name is required.")
-    protocol = prompt_value("Enter Protocol (http or https)", "http").lower()
-    if protocol not in ("http", "https"): raise ValueError("Protocol must be http or https.")
-    address = prompt_value("Enter API Address", "localhost")
-    port_text = prompt_value("Enter API Port", "8080")
-    if not port_text.isdigit() or not (1 <= int(port_text) <= 65535): raise ValueError("Port must be between 1 and 65535.")
-    port = int(port_text)
-    check_api_port_available(db, api_type, address, port)
-    debug = prompt_value("Enter API Debug (true or false)", "true").lower()
-    if debug not in ("true", "false"): raise ValueError("API Debug must be true or false.")
-    allow_query_key = prompt_value("Allow query-string key authentication (true or false)", "false").lower()
-    if allow_query_key not in ("true", "false"): raise ValueError("Allow query key must be true or false.")
-    read_only = "false"
-    if api_type == "public":
-        read_only = prompt_value("Public API read-only mode (true or false)", "false").lower()
-        if read_only not in ("true", "false"): raise ValueError("Read-only mode must be true or false.")
-    remote_access = prompt_value("Allow automated remote database access (true or false)", "false").lower()
-    if remote_access not in ("true", "false"): raise ValueError("Remote access must be true or false.")
-    if remote_access == "true" and protocol != "https":
-        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
-    show_keys(db)
-    key1 = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
-    key2 = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
-    if not key1 or not key2: raise ValueError("Both secret keys are required.")
-    if any(ch in key1 + key2 for ch in "\n=/\r"): raise ValueError("API keys cannot contain '/', '=' or line breaks.")
-    if hmac.compare_digest(key1, key2): raise ValueError("The two API keys must be different.")
-    register_key(db, key1); register_key(db, key2)
-    cfg_path = api_cfg_path(db, api_type)
-    was_running = process_alive(cfg_path.parent / "api.pid")
-    if was_running: stop_pid_file(cfg_path.parent / "api.pid")
-    cfg = {"Name": name, "Protocol": protocol, "Address": address, "Port": str(port),
-           "ApiDebug": debug, "AllowQueryKey": allow_query_key, "ReadOnly": read_only,
-           "RemoteAccess": remote_access, "SecretKey1": key1, "SecretKey2": key2}
-    write_kv(cfg_path, cfg, 0o600)
-    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=True)
-    if was_running: api_start(db, api_type)
-    cprint(f"API ({api_type}) setup completed successfully with two secret keys.")
-    if auth_file:
-        cprint("==================================================", CYAN)
-        cprint("REMOTE ACCESS AUTHORIZATION GENERATED", CYAN)
-        cprint(f"CDBM file: {auth_file}", CYAN)
-        cprint("Transfer this file to the source database secrets/ directory and run conn_setup.", YELLOW)
-        cprint("==================================================", CYAN)
-    cprint(f"Base path: {protocol}://{address}:{port}{api_prefix(cfg)}/", CYAN)
 
+# ==========================================================================
+# Webhooks
+# ==========================================================================
 
-def api_edit(db: str, api_type: str) -> None:
-    show_cli_banner()
-    path = api_cfg_path(db, api_type)
-    cfg = read_kv(path)
-    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
-    cfg["Name"] = prompt_value("Enter new Name", cfg.get("Name", "api"))
-    cfg["Protocol"] = prompt_value("Enter new Protocol", cfg.get("Protocol", "http")).lower()
-    if cfg["Protocol"] not in ("http", "https"): raise ValueError("Protocol must be http or https.")
-    cfg["Address"] = prompt_value("Enter new Address", cfg.get("Address", "localhost"))
-    port = prompt_value("Enter new Port", cfg.get("Port", "8080"))
-    if not port.isdigit() or not (1 <= int(port) <= 65535): raise ValueError("Invalid port.")
-    check_api_port_available(db, api_type, cfg["Address"], int(port))
-    cfg["Port"] = port
-    cfg["ApiDebug"] = prompt_value("Enter new API Debug", cfg.get("ApiDebug", "true")).lower()
-    if cfg["ApiDebug"] not in ("true", "false"): raise ValueError("API Debug must be true or false.")
-    cfg["AllowQueryKey"] = prompt_value("Allow query-string key authentication", cfg.get("AllowQueryKey", "false")).lower()
-    if cfg["AllowQueryKey"] not in ("true", "false"): raise ValueError("AllowQueryKey must be true or false.")
-    if api_type == "public":
-        cfg["ReadOnly"] = prompt_value("Public API read-only mode", cfg.get("ReadOnly", "false")).lower()
-        if cfg["ReadOnly"] not in ("true", "false"): raise ValueError("ReadOnly must be true or false.")
-    cfg["RemoteAccess"] = prompt_value("Allow automated remote database access", cfg.get("RemoteAccess", "false")).lower()
-    if cfg["RemoteAccess"] not in ("true", "false"): raise ValueError("RemoteAccess must be true or false.")
-    if cfg["RemoteAccess"] == "true" and cfg["Protocol"] != "https":
-        raise ValueError("Automated remote access requires HTTPS and a trusted server certificate.")
-    show_keys(db)
-    cfg["SecretKey1"] = resolve_key(db, getpass.getpass("Enter FIRST API Secret Key: ").strip())
-    cfg["SecretKey2"] = resolve_key(db, getpass.getpass("Enter SECOND API Secret Key: ").strip())
-    if not cfg["SecretKey1"] or not cfg["SecretKey2"] or hmac.compare_digest(cfg["SecretKey1"], cfg["SecretKey2"]):
-        raise ValueError("Two different, non-empty secret keys are required.")
-    if any(ch in cfg["SecretKey1"] + cfg["SecretKey2"] for ch in "\n=/\r"):
-        raise ValueError("API keys cannot contain '/', '=' or line breaks.")
-    register_key(db, cfg["SecretKey1"]); register_key(db, cfg["SecretKey2"])
-    was_running = process_alive(path.parent / "api.pid")
-    if was_running: stop_pid_file(path.parent / "api.pid")
-    write_kv(path, cfg, 0o600)
-    auth_file = ensure_remote_access_authorization(db, api_type, cfg, rotate=False)
-    if was_running: api_start(db, api_type)
-    cprint("API configuration updated successfully.")
-    if auth_file:
-        cprint(f"CDBM authorization file: {auth_file}", CYAN)
-    elif cfg.get("RemoteAccess", "false").lower() != "true":
-        cprint("Automated remote access is disabled and any previous CDBM authorization has been revoked.", YELLOW)
-
-
-def api_start(db: str, api_type: str) -> None:
+def webhook_paths(db: str) -> dict[str, pathlib.Path]:
     d = ensure_db_layout(db)
-    cfg_path = api_cfg_path(db, api_type)
-    cfg = read_kv(cfg_path)
-    if not cfg: raise ValueError(f"API ({api_type}) is not configured. Run api_setup {api_type} first.")
-    api_pair(db, api_type)
-    api_dir = cfg_path.parent
-    pid_file = api_dir / "api.pid"
-    if process_alive(pid_file): raise ValueError(f"API ({api_type}) is already running (PID {pid_value(pid_file)}).")
-    address = cfg.get("Address", "localhost")
-    port = int(cfg.get("Port", "8080"))
-    with socket.socket() as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try: s.bind((address, port))
-        except OSError as exc: raise ValueError(f"Address '{address}' and port {port} are unavailable: {exc}")
-    log = (api_dir / "server.log").open("ab")
-    token = uuid.uuid4().hex
-    proc = subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--serve", db, api_type],
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True, cwd=pathlib.Path.cwd(), env=process_env(token), close_fds=True)
-    time.sleep(0.35)
-    if proc.poll() is not None:
-        log.close()
-        raise RuntimeError(f"API failed to start. Check {api_dir / 'server.log'}.")
-    write_managed_pid(pid_file, proc, token, f"api:{db}:{api_type}")
-    log.close()
-    cprint(f"API ({api_type}) server started successfully on port {port} (PID: {proc.pid})!")
-    cprint(f"URL: {cfg.get('Protocol', 'http')}://{address}:{port}{api_prefix(cfg)}/", CYAN)
-    cprint("Authentication: Authorization: Bearer <key1>/<key2>", CYAN)
+    return {"webhooks": d["webhooks_cfg"], "secrets": d["webhook_secrets"],
+            "events": d["webhook_events"], "log": d["webhook_log"]}
 
 
-def api_status(db: str, api_type: str) -> None:
-    path = api_cfg_path(db, api_type)
-    cfg = read_kv(path)
-    pid = path.parent / "api.pid"
-    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
-    running = process_alive(pid)
-    print(f"{CYAN}{BOLD}=================================================={RESET}")
-    print(f"{CYAN}{BOLD}       API SERVER STATUS ({api_type.upper()})       {RESET}")
-    print(f"{CYAN}{BOLD}=================================================={RESET}")
-    for label, value in (("Name", cfg.get("Name", "")), ("Type", api_type.upper()),
-                         ("Status", "Running" if running else "Stopped"),
-                         ("PID", str(pid_value(pid)) if running else "-"),
-                         ("Protocol", cfg.get("Protocol", "http")), ("Address", cfg.get("Address", "localhost")),
-                         ("Port", cfg.get("Port", "8080")), ("Base Path", api_prefix(cfg)),
-                         ("Debug", cfg.get("ApiDebug", "true")),
-                         ("Allow Query Key", cfg.get("AllowQueryKey", "false")),
-                         ("Read Only", cfg.get("ReadOnly", "false")),
-                         ("Remote Access", cfg.get("RemoteAccess", "false"))):
-        print(f"  {BOLD}{label + ':':<15}{RESET} {GREEN if label == 'Status' and running else YELLOW}{value}{RESET}")
-    print(f"{CYAN}=================================================={RESET}")
+def webhook_records(db: str) -> dict[str, dict[str, Any]]:
+    raw = _read_json_object(webhook_paths(db)["webhooks"])
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
 
-def api_request(db: str, args: list[str]) -> None:
-    insecure = "--insecure" in args
-    args = [item for item in args if item != "--insecure"]
-    if len(args) < 2: raise ValueError("Usage: api_request <public|secret> <endpoint> [--insecure]")
-    api_type = args[0]
-    cfg_path = api_cfg_path(db, api_type)
-    cfg = read_kv(cfg_path)
-    if not cfg: raise ValueError(f"API ({api_type}) is not configured.")
-    pid_file = cfg_path.parent / "api.pid"
-    if not process_alive(pid_file): raise ValueError(f"API ({api_type}) is not running.")
-    key1, key2 = api_pair(db, api_type)
-    endpoint = " ".join(args[1:]).strip().lstrip("/").replace(" ", "/")
-    protocol = cfg.get("Protocol", "http").lower()
-    address = cfg.get("Address", "localhost")
-    port = cfg.get("Port", "8080")
-    local_cert = cfg_path.parent / "server.crt"
-    request_host = address
-    if protocol == "https" and not insecure and address in {"127.0.0.1", "::1"} and local_cert.is_file():
-        request_host = "localhost"
-    base = f"{protocol}://{request_host}:{port}{api_prefix(cfg)}"
-    key_value = urllib.parse.quote(key1, safe="") + "/" + urllib.parse.quote(key2, safe="")
-    url = f"{base}/{endpoint}/" if endpoint else f"{base}/"
-    command = ["curl", "-sS", "--max-time", "10", "-H", f"Authorization: Bearer {key_value}"]
-    if protocol == "https":
-        if insecure:
-            command.append("--insecure")
-        elif request_host == "localhost" and local_cert.is_file():
-            command.extend(["--cacert", str(local_cert)])
-    command.append(url)
-    result = subprocess.run(command, text=True, capture_output=True)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "API request failed.")
-    print(result.stdout)
+def webhook_write_records(db: str, records: dict[str, dict[str, Any]]) -> None:
+    atomic_write_json(webhook_paths(db)["webhooks"], records, 0o600)
 
 
-def api_key_command(db: str, args: list[str]) -> None:
-    if not args or args[0] == "list":
-        show_keys(db); return
+def webhook_secret_records(db: str) -> dict[str, str]:
+    raw = _read_json_object(webhook_paths(db)["secrets"])
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def webhook_event_enabled(db: str, event: str) -> bool:
+    flags = _read_json_object(webhook_paths(db)["events"])
+    return str(flags.get(event, "true")).lower() == "true"
+
+
+def webhook_event_command(db: str, args: list[str]) -> None:
+    if len(args) != 2:
+        raise ValueError("Usage: webhook_events <event> <true|false>")
+    event, state = args[0], parse_bool(args[1])
+    if event not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", event) and event != "*":
+        raise ValueError(f"Webhook event '{event}' is not in the supported event catalog.")
+    path = webhook_paths(db)["events"]
+    flags = _read_json_object(path)
+    flags[event] = state
+    atomic_write_json(path, flags, 0o600)
+    cprint(f"Webhook event '{event}' set to '{state}'.")
+
+
+def webhook_selector_matches(selector: str, event: str, payload: dict[str, Any]) -> bool:
+    name, sep, table_filter = selector.partition(":")
+    if table_filter:
+        if str(payload.get("table", "")) != table_filter:
+            return False
+    if name == "*":
+        return True
+    if name.endswith(".*"):
+        return event.startswith(name[:-1])
+    return name == event
+
+
+def _append_webhook_log(db: str, entry: dict[str, Any]) -> None:
+    path = webhook_paths(db)["log"]
+    with _WEBHOOK_LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+
+def _deliver_webhook(db: str, name: str, target: dict[str, Any], event: str,
+                     payload: dict[str, Any], delivery_id: str) -> None:
+    url = str(target.get("url", ""))
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
+                                 "event": event, "audit_event": "webhook.delivery_failed", "status_code": 0,
+                                 "latency_ms": 0, "error": "Webhook URL must use HTTP or HTTPS.",
+                                 "delivery_id": delivery_id})
+        return
+    paths = webhook_paths(db)
+    secret_id = str(target.get("secret", ""))
+    secret = webhook_secret_records(db).get(secret_id, "") if secret_id else ""
+    try:
+        payload = addon_transform_webhook_payload(db, name, target, event, payload)
+    except Exception:
+        pass
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest() if secret else ""
+    retries = max(0, min(3, int(target.get("retries", 1))))
+    timeout = max(1, min(30, int(target.get("timeout", 5))))
+    last_status = 0
+    last_error = ""
+    latency_ms = 0
+    for attempt in range(retries + 1):
+        started = time.monotonic()
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"CustomDB-Manager/{APP_VERSION}",
+            "X-CustomDB-Event": event,
+            "X-CustomDB-Delivery": delivery_id,
+            "X-CustomDB-Signature": f"sha256={signature}" if signature else "",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                last_status = int(response.status)
+                last_error = ""
+        except urllib.error.HTTPError as exc:
+            last_status = int(exc.code)
+            last_error = f"HTTP {exc.code}"
+        except Exception as exc:
+            last_status = 0
+            last_error = str(exc)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if 200 <= last_status < 300:
+            break
+        if last_status and last_status < 500:
+            break
+        if attempt < retries:
+            time.sleep(min(0.25 * (attempt + 1), 0.75))
+    delivery_event = "webhook.delivery_succeeded" if 200 <= last_status < 300 else "webhook.delivery_failed"
+    _append_webhook_log(db, {"time": dt.datetime.now().astimezone().isoformat(), "webhook": name,
+                             "event": event, "audit_event": delivery_event, "status_code": last_status,
+                             "latency_ms": latency_ms, "error": last_error, "delivery_id": delivery_id})
+
+
+def emit_webhook_event(db: str, event: str, data: dict[str, Any] | None = None, wait: bool = False) -> None:
+    if not db or db == "none":
+        return
+    try:
+        addon_payload = {"event": event, "database": db, "data": data or {}}
+        _addon_enqueue_worker_event(db, event, addon_payload)
+    except Exception:
+        pass
+    workers: list[tuple[subprocess.Popen, float]] = []
+    try:
+        paths = webhook_paths(db)
+        flags = _read_json_object(paths["events"])
+        group = event.split(".", 1)[0] + ".*" if "." in event else "*"
+        if str(flags.get("*", "true")).lower() != "true" or str(flags.get(group, "true")).lower() != "true" or str(flags.get(event, "true")).lower() != "true":
+            return
+        payload = {"event": event, "database": db,
+                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                   "version": APP_VERSION, "data": data or {}}
+        for name, record in webhook_records(db).items():
+            if str(record.get("active", "false")).lower() != "true":
+                continue
+            subscriptions = record.get("events", ["*"])
+            if isinstance(subscriptions, str): subscriptions = [x.strip() for x in subscriptions.split(",") if x.strip()]
+            if not any(webhook_selector_matches(str(selector), event, payload.get("data", {})) for selector in subscriptions):
+                continue
+            delivery_id = uuid.uuid4().hex
+            payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            proc = subprocess.Popen(
+                ["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
+                 db, name, event, payload_json, delivery_id],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, cwd=str(pathlib.Path.cwd()),
+                env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True,
+            )
+            if wait:
+                timeout = max(2, min(125, int(record.get("timeout", 5)) * (int(record.get("retries", 1)) + 1) + 2))
+                workers.append((proc, float(timeout)))
+        for proc, timeout in workers:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError): proc.terminate()
+                with contextlib.suppress(Exception): proc.wait(timeout=1)
+    except Exception:
+        return
+
+
+def webhook_secret_command(db: str, args: list[str]) -> None:
+    if not args or args[0].lower() == "list":
+        records = webhook_secret_records(db)
+        print(f"{CYAN}{BOLD}Webhook HMAC Secrets ({db}):{RESET}")
+        if not records: print("  (No signing secrets registered)")
+        for name, value in records.items():
+            fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            print(f"  - {CYAN}{name}{RESET}: [hidden] (sha256:{fingerprint})")
+        return
     action = args[0].lower()
     if action == "add":
-        if len(args) != 2: raise ValueError("Usage: api_key add <key>")
-        value = args[1]
-        if not value or any(ch in value for ch in "\n=/") or "\r" in value: raise ValueError("Invalid key value. Keys cannot contain '/', '=' or line breaks.")
-        records = key_records(db)
-        if any(value == v for _, v in records): raise ValueError("This secret key already exists.")
-        idx = 1
-        names = {k for k, _ in records}
-        while f"secret_key_{idx}" in names: idx += 1
-        records.append((f"secret_key_{idx}", value)); write_key_records(db, records)
-        cprint(f"Secret key added successfully as secret_key_{idx}.")
-    elif action == "remove":
-        if len(args) != 2: raise ValueError("Usage: api_key remove <key|secret_key_N>")
-        target = args[1]
-        records = key_records(db)
-        match = next(((k, v) for k, v in records if k == target or v == target), None)
-        if match:
-            for api_type in ("public", "secret"):
-                api_cfg = read_kv(api_cfg_path(db, api_type))
-                if match[1] in (api_cfg.get("SecretKey1"), api_cfg.get("SecretKey2")):
-                    raise ValueError(f"Key '{target}' is currently used by API '{api_type}'. Edit/delete that API configuration first.")
-        new = [(k, v) for k, v in records if k != target and v != target]
-        if len(new) == len(records): raise ValueError(f"Secret key '{target}' was not found.")
-        write_key_records(db, new); cprint(f"Secret key '{target}' removed successfully.")
+        if len(args) > 2: raise ValueError("Usage: webhook_secret add [secret_id]")
+        records = webhook_secret_records(db)
+        value = getpass.getpass("Enter webhook HMAC signing secret: ").strip()
+        if len(value) < 16 or any(ch in value for ch in "\r\n\x00"):
+            raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
+        if value in records.values(): raise ValueError("This signing secret is already registered.")
+        name = args[1] if len(args) == 2 else ""
+        if name:
+            valid_name(name, "webhook secret identifier")
+            if name in records: raise FileExistsError(f"Webhook secret '{name}' already exists.")
+        else:
+            index = 1
+            while f"webhook_secret_{index}" in records: index += 1
+            name = f"webhook_secret_{index}"
+        records[name] = value
+        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
+        cprint(f"Webhook signing secret registered as '{name}'.")
+        cprint(f"Created parameters: id={name}, minimum_length=16, storage=per-database secrets, value=[hidden]", CYAN)
+        return
+    if action == "remove":
+        if len(args) != 2: raise ValueError("Usage: webhook_secret remove <secret_id>")
+        records = webhook_secret_records(db)
+        name = args[1]
+        if name not in records: raise FileNotFoundError("Webhook signing secret not found.")
+        if any(str(item.get("secret", "")) == name for item in webhook_records(db).values()):
+            raise ValueError("This secret is assigned to a webhook. Reassign or remove that webhook first.")
+        del records[name]
+        atomic_write_json(webhook_paths(db)["secrets"], records, 0o600)
+        cprint(f"Webhook signing secret '{name}' removed successfully.")
+        return
+    raise ValueError("Usage: webhook_secret <add|remove|list> [secret_id]")
+
+
+def _validate_webhook_record(name: str, url: str, events: list[str], secret_id: str,
+                             retries: int = 1, timeout: int = 5) -> dict[str, Any]:
+    valid_name(name, "webhook name")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Webhook URL must be an absolute HTTP or HTTPS URL.")
+    if not events: events = ["*"]
+    for event in events:
+        pattern = event.partition(":")[0]
+        if pattern not in WEBHOOK_EVENT_CATALOG and not re.fullmatch(r"(?:database|table|column|index|record|data|backup|api|webhook|conn|system|addon)\.\*", pattern) and pattern != "*":
+            raise ValueError(f"Unsupported webhook event selector: {event}")
+        if ":" in event and (not event.partition(":")[2] or "/" in event.partition(":")[2]):
+            raise ValueError(f"Invalid table filter in webhook selector: {event}")
+    if not 0 <= int(retries) <= 3: raise ValueError("Webhook retries must be between 0 and 3.")
+    if not 1 <= int(timeout) <= 30: raise ValueError("Webhook timeout must be between 1 and 30 seconds.")
+    return {"url": url, "events": events, "active": "true", "secret": secret_id,
+            "retries": int(retries), "timeout": int(timeout),
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+def webhook_list(db: str, as_json: bool = False) -> None:
+    records = webhook_records(db)
+    if as_json:
+        print(json.dumps({"status": "success", "database": db, "webhooks": records}, ensure_ascii=False, indent=2))
+        return
+    print(f"{CYAN}{BOLD}Registered Webhooks ({db}):{RESET}")
+    if not records: print("  (No webhooks registered)")
+    for name, record in records.items():
+        print(f"  - {CYAN}{name}{RESET} -> Status: {GREEN if record.get('active') == 'true' else YELLOW}{record.get('active', 'false')}{RESET}, URL: {record.get('url', '')}, Events: {', '.join(record.get('events', []))}")
+
+
+def webhook_setup(db: str, args: list[str]) -> None:
+    if args:
+        if len(args) < 2: raise ValueError("Usage: webhook_setup <name> <url> [events] [secret] [--retries=N]")
+        name, url = args[0], args[1]
+        option_args = [x for x in args[2:] if x.startswith("--")]
+        value_args = [x for x in args[2:] if not x.startswith("--")]
+        events = [x for x in value_args[0].split(",") if x] if value_args else ["*"]
+        secret_id = value_args[1] if len(value_args) >= 2 else ""
+        retries = next((int(x.split("=", 1)[1]) for x in option_args if x.startswith("--retries=")), 1)
+        target = _validate_webhook_record(name, url, events, secret_id, retries)
     else:
-        raise ValueError("Usage: api_key <add|remove|list> <key>")
+        show_cli_banner()
+        print(f"{CYAN}{BOLD}      WEBHOOK SETUP FOR: {db}      {RESET}\n")
+        name = prompt_value("Enter Webhook Name")
+        url = prompt_value("Enter Destination URL")
+        events_text = prompt_value("Enter Events (comma-separated or *)", "*")
+        secret_value = getpass.getpass("HMAC signing secret (leave blank to skip): ").strip()
+        secret_id = ""
+        if secret_value:
+            if len(secret_value) < 16 or any(ch in secret_value for ch in "\r\n\x00"):
+                raise ValueError("HMAC secrets must contain at least 16 characters and no control line breaks.")
+            secrets_store = webhook_secret_records(db)
+            secret_id = next((key for key, value in secrets_store.items() if hmac.compare_digest(value, secret_value)), "")
+            if not secret_id:
+                index = 1
+                while f"webhook_secret_{index}" in secrets_store: index += 1
+                secret_id = f"webhook_secret_{index}"
+                secrets_store[secret_id] = secret_value
+                atomic_write_json(webhook_paths(db)["secrets"], secrets_store, 0o600)
+        retries = int(prompt_value("Retry attempts (0-3)", "1"))
+        target = _validate_webhook_record(name, url, [x.strip() for x in events_text.split(",") if x.strip()], secret_id, retries)
+    records = webhook_records(db)
+    if name in records: raise FileExistsError(f"Webhook '{name}' already exists.")
+    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
+    records[name] = target
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' registered successfully.")
+    print(f"{CYAN}Created webhook parameters:{RESET}")
+    for key in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = target.get(key, "")
+        if key == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {key}: {value}")
+
+
+def webhook_status(db: str, name: str) -> None:
+    record = webhook_records(db).get(name)
+    if record is None: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    print(f"{CYAN}{BOLD}Webhook Status: {name} ({db}){RESET}")
+    for key in ("url", "active", "events", "secret", "retries", "timeout", "created_at"):
+        value = record.get(key, "")
+        if key == "secret" and value: value = f"{value} (value hidden)"
+        print(f"  - {CYAN}{key}{RESET}: {value}")
+    print("  Recent deliveries:")
+    log_path = webhook_paths(db)["log"]
+    if log_path.exists():
+        entries = []
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]:
+            with contextlib.suppress(json.JSONDecodeError):
+                item = json.loads(line)
+                if item.get("webhook") == name: entries.append(item)
+        for item in entries[-10:]:
+            print(f"    - {item.get('time', '')} | {item.get('event', '')} | HTTP {item.get('status_code', 0)} | {item.get('latency_ms', 0)} ms | {item.get('error', '')}")
+        if not entries: print("    (No delivery history)")
+    else: print("    (No delivery history)")
+
+
+def webhook_configs(db: str, args: list[str]) -> None:
+    if not args: raise ValueError("Usage: webhook_configs <name> [key] [value]")
+    name = args[0]
+    records = webhook_records(db)
+    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    record = records[name]
+    if len(args) == 1:
+        print(f"{CYAN}{BOLD}Webhook Configuration ({name}):{RESET}")
+        for key, value in record.items():
+            shown = f"{value} (hidden)" if key == "secret" and value else value
+            print(f"  - {CYAN}{key}{RESET}: {shown}")
+        print("Use: webhook_configs <name> <url|events|active|secret|retries|timeout> <value>")
+        return
+    if len(args) == 2:
+        key = args[1]
+        if key not in record: raise ValueError(f"Webhook configuration key '{key}' does not exist.")
+        value = record[key]
+        if key == "secret" and value: value = f"{value} [value hidden]"
+        print(f"{key}={value}")
+        return
+    if len(args) != 3: raise ValueError("Usage: webhook_configs <name> <key> <value>")
+    key, value = args[1], args[2]
+    if key == "url":
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc: raise ValueError("Webhook URL must use HTTP or HTTPS.")
+        record[key] = value
+    elif key == "events":
+        record[key] = [x.strip() for x in value.split(",") if x.strip()]
+        _validate_webhook_record(name, record["url"], record[key], str(record.get("secret", "")), int(record.get("retries", 1)))
+    elif key == "active": record[key] = parse_bool(value)
+    elif key == "secret":
+        if value and value not in webhook_secret_records(db): raise ValueError("The selected webhook HMAC secret is not registered.")
+        record[key] = value
+    elif key == "retries":
+        if not value.isdigit() or not 0 <= int(value) <= 3: raise ValueError("retries must be between 0 and 3.")
+        record[key] = int(value)
+    elif key == "timeout":
+        if not value.isdigit() or not 1 <= int(value) <= 30: raise ValueError("timeout must be between 1 and 30 seconds.")
+        record[key] = int(value)
+    else: raise ValueError("Supported keys: url, events, active, secret, retries, timeout.")
+    records[name] = record
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' configuration '{key}' updated successfully.")
+    print(f"{CYAN}Updated webhook parameters:{RESET}")
+    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = records[name].get(param, "")
+        if param == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {param}: {value}")
+
+
+def webhook_edit(db: str, args: list[str]) -> None:
+    if len(args) >= 3:
+        webhook_configs(db, args)
+        return
+    if len(args) != 1: raise ValueError("Usage: webhook_edit <name>")
+    name = args[0]
+    records = webhook_records(db)
+    if name not in records: raise FileNotFoundError(f"Webhook '{name}' does not exist.")
+    current = records[name]
+    show_cli_banner()
+    print(f"{CYAN}{BOLD}      EDIT WEBHOOK: {name}      {RESET}\n")
+    url = prompt_value("Destination URL", current.get("url", ""))
+    events = prompt_value("Events (comma-separated or *)", ",".join(current.get("events", ["*"])))
+    active = parse_bool(prompt_value("Active (true or false)", str(current.get("active", "true"))))
+    secret_id = prompt_value("HMAC Secret ID (optional)", str(current.get("secret", "")))
+    retries = int(prompt_value("Retry attempts (0-3)", str(current.get("retries", 1))))
+    replacement = _validate_webhook_record(name, url, [x.strip() for x in events.split(",") if x.strip()], secret_id, retries,
+                                           int(current.get("timeout", 5)))
+    replacement["active"] = active
+    replacement["created_at"] = current.get("created_at", replacement["created_at"])
+    if secret_id and secret_id not in webhook_secret_records(db): raise ValueError(f"HMAC secret '{secret_id}' is not registered.")
+    records[name] = replacement
+    webhook_write_records(db, records)
+    cprint(f"Webhook '{name}' updated successfully.")
+    print(f"{CYAN}Updated webhook parameters:{RESET}")
+    for param in ("url", "events", "active", "secret", "retries", "timeout", "created_at"):
+        value = records[name].get(param, "")
+        if param == "secret" and value: value = f"{value} [value hidden]"
+        print(f"  - {param}: {value}")
+
+
+def webhook_command(db: str, command: str, args: list[str]) -> None:
+    if command == "webhook_setup": webhook_setup(db, args); return
+    if command == "webhook_secret": webhook_secret_command(db, args); return
+    if command == "webhook_events": webhook_event_command(db, args); return
+    if command == "webhook_list": webhook_list(db); return
+    if command == "webhook_status":
+        if len(args) != 1: raise ValueError("Usage: webhook_status <name>")
+        webhook_status(db, args[0]); return
+    if command in ("webhook_start", "webhook_stop"):
+        if len(args) != 1: raise ValueError(f"Usage: {command} <name>")
+        records = webhook_records(db)
+        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        records[args[0]]["active"] = "true" if command == "webhook_start" else "false"
+        webhook_write_records(db, records)
+        cprint(f"Webhook '{args[0]}' {'activated' if command == 'webhook_start' else 'paused'} successfully.")
+        print(f"{CYAN}Updated parameters: name={args[0]}, active={records[args[0]]['active']}{RESET}")
+        return
+    if command == "webhook_delete":
+        if len(args) != 1: raise ValueError("Usage: webhook_delete <name>")
+        records = webhook_records(db)
+        if args[0] not in records: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        del records[args[0]]
+        webhook_write_records(db, records)
+        cprint(f"Webhook '{args[0]}' deleted successfully.")
+        return
+    if command == "webhook_configs": webhook_configs(db, args); return
+    if command == "webhook_edit": webhook_edit(db, args); return
+    if command == "webhook_test":
+        if len(args) != 1: raise ValueError("Usage: webhook_test <name>")
+        record = webhook_records(db).get(args[0])
+        if record is None: raise FileNotFoundError(f"Webhook '{args[0]}' does not exist.")
+        target = dict(record)
+        target["active"] = "true"
+        payload = {"event": "webhook.ping", "database": db,
+                   "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                   "version": APP_VERSION, "data": {"test": True, "webhook": args[0]}}
+        delivery_id = uuid.uuid4().hex
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        subprocess.Popen(["bash", str(SHELL_SCRIPT), "--db-manager-internal", "--webhook-deliver",
+                          db, args[0], "webhook.ping", payload_json, delivery_id],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, cwd=str(pathlib.Path.cwd()),
+                         env={**os.environ, "DB_MANAGER_SCRIPT": str(SHELL_SCRIPT)}, close_fds=True)
+        cprint(f"Test event queued for webhook '{args[0]}'.", CYAN)
+        return
+    raise ValueError(f"Unknown webhook command: {command}")
+
+
+
+# ==========================================================================
+# Backups, retention and backup scheduling
+# ==========================================================================
+
+def default_backup_config() -> dict[str, dict[str, str]]:
+    return {
+        "General": {"default_backup_name": "auto", "auto_compression": "true", "verify_integrity": "false", "backup_storage_path": ""},
+        "Retention": {"max_backups": "10", "auto_cleanup": "false", "keep_daily": "false", "keep_weekly": "false"},
+        "Schedule": {"default_interval": "1h", "background_daemon": "true", "notify_on_completion": "false"},
+        "Security": {"encrypt_backups": "false", "storage_permissions": "700", "sign_manifest": "false"},
+    }
+
+
+def write_backup_config(path: pathlib.Path, cfg: dict[str, dict[str, str]]) -> None:
+    lines = []
+    for section, values in cfg.items():
+        lines.append(f"[{section}]")
+        lines.extend(f"{k}={v}" for k, v in values.items())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, "\n".join(lines) + "\n", 0o600)
+
+
+def read_backup_config(db: str) -> dict[str, dict[str, str]]:
+    d = ensure_db_layout(db)
+    cfg = default_backup_config()
+    section = None
+    for raw in d["backup_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            cfg.setdefault(section, {})
+        elif "=" in line and section:
+            k, v = line.split("=", 1)
+            cfg.setdefault(section, {})[k.strip()] = v.strip()
+    return cfg
+
+
+def cfg_value(cfg: dict[str, dict[str, str]], key: str, default: str = "") -> str:
+    for values in cfg.values():
+        if key in values:
+            return values[key]
+    return default
+
+
+def backup_directory(db: str, cfg: dict[str, dict[str, str]] | None = None, create: bool = True) -> pathlib.Path:
+    """Return the per-database backup directory, optionally on another filesystem.
+
+    A configured external path must already exist and reside on a different
+    filesystem from db_manage. This prevents a missing secondary disk from
+    silently becoming an ordinary directory on the primary disk.
+    """
+    d = dirs(db)
+    if cfg is None:
+        cfg = read_backup_config(db)
+    raw = cfg_value(cfg, "backup_storage_path", "").strip()
+    if not raw:
+        target = d["backups"]
+        if create:
+            target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    base = pathlib.Path(raw).expanduser()
+    if not base.is_absolute():
+        raise ValueError("backup_storage_path must be an absolute directory on the secondary disk.")
+    try:
+        base = base.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(f"Configured backup storage is unavailable: {raw} ({exc}).") from exc
+    if not base.is_dir():
+        raise ValueError("backup_storage_path must point to an existing directory.")
+    try:
+        primary_device = ROOT.resolve().stat().st_dev
+        backup_device = base.stat().st_dev
+    except OSError as exc:
+        raise RuntimeError(f"Cannot verify backup storage filesystem: {exc}") from exc
+    if backup_device == primary_device:
+        raise ValueError("backup_storage_path must be on a different filesystem from the primary db_manage directory.")
+    if not os.access(base, os.W_OK | os.X_OK):
+        raise PermissionError(f"Backup storage directory is not writable: {base}")
+    target = base / valid_name(db, "database name")
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+        os.chmod(target, 0o700)
+    return target
+
+
+def validate_backup_storage_path(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ""
+    base = pathlib.Path(value).expanduser()
+    if not base.is_absolute():
+        raise ValueError("backup_storage_path must be an absolute path. Use an empty value to restore local storage.")
+    if not base.exists() or not base.is_dir():
+        raise ValueError("The selected backup_storage_path must already exist and be mounted.")
+    resolved = base.resolve(strict=True)
+    if resolved.stat().st_dev == ROOT.resolve().stat().st_dev:
+        raise ValueError("The selected directory is on the primary filesystem. Choose a directory on the secondary disk.")
+    if not os.access(resolved, os.W_OK | os.X_OK):
+        raise PermissionError(f"The selected directory is not writable: {resolved}")
+    return str(resolved)
+
+
+def migrate_backup_files(old_dir: pathlib.Path, new_dir: pathlib.Path) -> int:
+    """Copy existing backup archives/manifests to the newly selected store."""
+    if old_dir.resolve() == new_dir.resolve():
+        return 0
+    if not old_dir.is_dir():
+        return 0
+    new_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in old_dir.iterdir():
+        if not item.is_file():
+            continue
+        destination = new_dir / item.name
+        if not destination.exists():
+            shutil.copy2(item, destination)
+            copied += 1
+    return copied
 
 
 def backup_candidates(db: str) -> list[pathlib.Path]:
@@ -3906,17 +3809,6 @@ def archive_base(path: pathlib.Path) -> str:
     for suffix in (".tar.gz.enc", ".tar.enc", ".tar.gz", ".tar"):
         if n.endswith(suffix): return n[:-len(suffix)]
     return path.stem
-
-
-def key_file(db: str, name: str) -> pathlib.Path:
-    return ensure_db_layout(db)["secrets"] / name
-
-
-def ensure_secret_file(path: pathlib.Path) -> bytes:
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(os.urandom(32)); os.chmod(path, 0o600)
-    return path.read_bytes()
 
 
 def apply_storage_permissions(db: str, cfg: dict[str, dict[str, str]]) -> None:
@@ -4101,13 +3993,6 @@ def safe_extract_db(archive: pathlib.Path, temp_dir: pathlib.Path, db: str) -> p
     return restored
 
 
-def running_api_types(db: str) -> list[str]:
-    result = []
-    for kind in ("public", "secret"):
-        if process_alive(db_dir(db) / "api" / kind / "api.pid"): result.append(kind)
-    return result
-
-
 def restore_backup(db: str, name: str, force: bool = False) -> None:
     d = ensure_db_layout(db)
     active_backup_cfg = read_backup_config(db)
@@ -4276,6 +4161,319 @@ def backup_configs(db: str, args: list[str]) -> None:
     if key == "sign_manifest" and value == "true": ensure_secret_file(key_file(db, "backup_manifest.key"))
 
 
+def backup_schedule(db: str, args: list[str]) -> None:
+    d = ensure_db_layout(db)
+    if not args:
+        print(f"{CYAN}{BOLD}Backup Schedule Functions ({db}):{RESET}")
+        for line in d["schedule_cfg"].read_text(encoding="utf-8").splitlines():
+            if not line.strip() or "=" not in line: continue
+            name, val = line.split("=", 1)
+            status, _, interval = val.partition(":")
+            pid = d["secrets"] / f"backup_{name}.pid"
+            proc = str(pid_value(pid)) if process_alive(pid) else "Stopped"
+            viewer = d["secrets"] / f"backup_{name}_viewer.pid"
+            viewer_status = "Open" if process_alive(viewer) else "Closed"
+            print(f"  - {CYAN}{name}{RESET} -> Status: {YELLOW}{status}{RESET}, Interval: {interval}, Process: {proc}, Log CLI: {viewer_status}")
+        return
+    if len(args) not in (2, 3): raise ValueError("Usage: backup_schedule <backup|backup_delete> <true|false> [interval]")
+    func, status = args[0], parse_bool(args[1])
+    if func not in ("backup", "backup_delete"): raise ValueError("Function must be 'backup' or 'backup_delete'.")
+    cfg = read_backup_config(db)
+    default = cfg_value(cfg, "default_interval", "1h") if func == "backup" else "1d"
+    interval = args[2] if len(args) == 3 else default
+    parse_interval(interval)
+    entries: dict[str, str] = {}
+    for line in d["schedule_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1); entries[k.strip()] = v.strip()
+    entries[func] = f"{status}:{interval}"
+    atomic_write_text(d["schedule_cfg"], "".join(f"{k}={v}\n" for k, v in entries.items()), 0o600)
+    pid_file = d["secrets"] / f"backup_{func}.pid"
+    if status == "true":
+        stop_backup_worker(db, func)
+        start_worker(db, func, interval)
+    else:
+        # Disable means stop both the hidden worker and its visible log CLI.
+        stop_backup_worker(db, func)
+        cprint(f"Backup function '{func}' disabled successfully; its worker and log CLI were closed.")
+
+
+
+# ==========================================================================
+# Managed processes and background workers
+# ==========================================================================
+
+def process_meta_path(pid_file: pathlib.Path) -> pathlib.Path:
+    return pid_file.with_name(pid_file.name + ".meta.json")
+
+
+def read_proc_stat(pid: int) -> dict[str, int] | None:
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        close = raw.rfind(")")
+        fields = raw[close + 2:].split()
+        return {"ppid": int(fields[1]), "pgid": int(fields[2]), "start_ticks": int(fields[19])}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        return [x.decode("utf-8", errors="replace") for x in raw.split(b"\0") if x]
+    except OSError:
+        return []
+
+
+def process_token_pids(token: str) -> list[int]:
+    """Find every live process carrying this service's unique token.
+
+    Unlike killing only the Bash PID, this also finds the embedded Python
+    interpreter and terminal shells even when a desktop terminal reparents
+    them into a different process group.
+    """
+    if not token:
+        return []
+    expected = f"DBM_PROCESS_TOKEN={token}".encode()
+    found: list[int] = []
+    try:
+        entries = list(pathlib.Path("/proc").iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            env = (entry / "environ").read_bytes().split(b"\0")
+            if expected in env:
+                found.append(int(entry.name))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def process_group_has_token(pgid: int, token: str) -> bool:
+    return any((info := read_proc_stat(pid)) and info["pgid"] == pgid
+               for pid in process_token_pids(token))
+
+
+def pid_value(pid_file: pathlib.Path) -> int | None:
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            raw = str(json.loads(raw).get("pid", ""))
+        return int(raw)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def write_managed_pid(pid_file: pathlib.Path, proc: subprocess.Popen, token: str, role: str) -> None:
+    info = read_proc_stat(proc.pid)
+    if not info:
+        raise RuntimeError(f"Could not read process identity for PID {proc.pid}.")
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(pid_file, f"{proc.pid}\n", 0o600)
+    meta = {
+        "pid": proc.pid,
+        "pgid": info["pgid"],
+        "start_ticks": info["start_ticks"],
+        "token": token,
+        "role": role,
+        "script": str(SHELL_SCRIPT),
+    }
+    meta_path = process_meta_path(pid_file)
+    atomic_write_text(meta_path, json.dumps(meta, indent=2) + "\n", 0o600)
+    os.chmod(pid_file, 0o600)
+    os.chmod(meta_path, 0o600)
+
+
+def remove_managed_pid(pid_file: pathlib.Path, token: str | None = None) -> None:
+    meta_path = process_meta_path(pid_file)
+    if token and meta_path.exists():
+        try:
+            if json.loads(meta_path.read_text(encoding="utf-8")).get("token") != token:
+                return
+        except Exception:
+            return
+    with contextlib.suppress(FileNotFoundError): pid_file.unlink()
+    with contextlib.suppress(FileNotFoundError): meta_path.unlink()
+
+
+def _is_embedded_manager_script(candidate: str) -> bool:
+    try:
+        path = pathlib.Path(candidate)
+        if not path.is_file() or path.suffix.lower() != ".sh":
+            return False
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        return "#__DBM_PYTHON_BEGIN__" in content and "--db-manager-internal" in content
+    except OSError:
+        return False
+
+
+def legacy_managed_command(pid: int, pid_file: pathlib.Path) -> bool:
+    """Identify this application's older PID-file formats without trusting PID alone."""
+    cmd = proc_cmdline(pid)
+    if not cmd:
+        return False
+    if pid_file.name == "api.pid":
+        api_type = pid_file.parent.name
+        db = pid_file.parents[2].name
+        # Previous unified editions ran `bash <manager.sh> --db-manager-internal --serve ...`.
+        embedded = any(_is_embedded_manager_script(item) for item in cmd)
+        if embedded and "--db-manager-internal" in cmd and "--serve" in cmd:
+            return db in cmd and api_type in cmd
+        # Earlier editions ran Python directly from the database's server.py.
+        legacy_server = str(pid_file.parent / "server.py")
+        return legacy_server in cmd and "server.py" in " ".join(cmd)
+    if pid_file.name.startswith("backup_") and pid_file.name.endswith(".pid"):
+        func = pid_file.name[len("backup_"):-len(".pid")]
+        embedded = any(_is_embedded_manager_script(item) for item in cmd)
+        if embedded and "--db-manager-internal" in cmd and "--worker" in cmd:
+            # Database-scoped worker PID files carry the database in their path.
+            if pid_file.parent.parent.name == "secrets" and pid_file.parent.parent.parent.name == "database":
+                db = pid_file.parent.parent.parent.name
+                return db in cmd and func in cmd
+            # Old global workers had no database-scoped folder; match function and script.
+            return func in cmd
+        # The initial manager launched the generated backup_server.py directly.
+        legacy_worker = str(pid_file.parent / "backup_server.py")
+        return legacy_worker in cmd and func in cmd
+    return False
+
+
+def process_alive(pid_file: pathlib.Path) -> bool:
+    if not pid_file.exists():
+        return False
+    pid = pid_value(pid_file)
+    if pid is None:
+        remove_managed_pid(pid_file)
+        return False
+    meta_path = process_meta_path(pid_file)
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            pgid = int(meta.get("pgid", pid))
+            token = str(meta.get("token", ""))
+            if token and process_token_pids(token):
+                return True
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        remove_managed_pid(pid_file)
+        return False
+    # Compatibility for PIDs created by previous versions: only treat a PID
+    # as ours when its command line identifies this exact embedded service.
+    return bool(read_proc_stat(pid) and legacy_managed_command(pid, pid_file))
+
+
+def process_tree(root_pid: int) -> list[int]:
+    """Return descendants of root_pid (children first) using /proc PPID data."""
+    ppid_map: dict[int, list[int]] = {}
+    try:
+        entries = pathlib.Path("/proc").iterdir()
+        for entry in entries:
+            if entry.name.isdigit():
+                info = read_proc_stat(int(entry.name))
+                if info:
+                    ppid_map.setdefault(info["ppid"], []).append(int(entry.name))
+    except OSError:
+        return [root_pid]
+    ordered: list[int] = []
+    stack = [(root_pid, False)]
+    seen: set[int] = set()
+    while stack:
+        pid, visited = stack.pop()
+        if visited:
+            ordered.append(pid)
+            continue
+        if pid in seen:
+            continue
+        seen.add(pid)
+        stack.append((pid, True))
+        for child in ppid_map.get(pid, []):
+            stack.append((child, False))
+    return ordered
+
+
+def stop_pid_file(pid_file: pathlib.Path) -> bool:
+    if not pid_file.exists() and not process_meta_path(pid_file).exists():
+        return False
+    pid = pid_value(pid_file)
+    meta_path = process_meta_path(pid_file)
+    stopped = False
+    meta = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    token = str(meta.get("token", ""))
+    pgid = int(meta.get("pgid", pid or -1)) if str(meta.get("pgid", pid or -1)).lstrip("-").isdigit() else -1
+
+    # Current managed daemons get a unique environment token and a dedicated
+    # process group. Killing the group always terminates the Bash wrapper, the
+    # embedded Python interpreter and any subprocesses it spawned.
+    managed_pids = process_token_pids(token) if token else []
+    if token and managed_pids:
+        # Signal each token-owned process, not merely the recorded Bash PID or
+        # its process group. This also handles GUI terminal clients that reparent
+        # their visible shell into another session/process group.
+        for managed_pid in managed_pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(managed_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and process_token_pids(token):
+            time.sleep(0.1)
+        for managed_pid in process_token_pids(token):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(managed_pid, signal.SIGKILL)
+        stopped = True
+    elif pid and read_proc_stat(pid) and legacy_managed_command(pid, pid_file):
+        info = read_proc_stat(pid) or {}
+        group = info.get("pgid", -1)
+        if group == pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGTERM)
+            time.sleep(0.25)
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(group, signal.SIGKILL)
+        else:
+            # Old workers could share the terminal's process group. Never kill
+            # that group; terminate only the identified service's process tree.
+            tree = process_tree(pid)
+            for child in tree:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGTERM)
+            time.sleep(0.25)
+            for child in tree:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(child, signal.SIGKILL)
+        stopped = True
+    else:
+        # Handle the narrow upgrade case where the old Bash parent died but its
+        # child Python server remains in the old dedicated process group.
+        remaining = process_token_pids(token) if token else []
+        if remaining:
+            for managed_pid in remaining:
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGTERM)
+            time.sleep(0.25)
+            for managed_pid in process_token_pids(token):
+                with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(managed_pid, signal.SIGKILL)
+            stopped = True
+
+    remove_managed_pid(pid_file)
+    return stopped or pid is not None
+
+
+def process_env(token: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["DB_MANAGER_SCRIPT"] = str(SHELL_SCRIPT)
+    env["DBM_PROCESS_TOKEN"] = token
+    return env
+
+
+def stop_backup_worker(db: str, func: str) -> bool:
+    d = dirs(db)
+    worker_stopped = stop_pid_file(d["secrets"] / f"backup_{func}.pid")
+    viewer_stopped = stop_pid_file(d["secrets"] / f"backup_{func}_viewer.pid")
+    return worker_stopped or viewer_stopped
+
+
 def open_log_terminal(db: str, func: str, log_path: pathlib.Path) -> None:
     title = f"Custom DB Manager - {db} - {func}"
     quoted_log = shlex.quote(str(log_path))
@@ -4342,43 +4540,6 @@ def start_worker(db: str, func: str, interval: str) -> None:
     open_log_terminal(db, func, log_path)
 
 
-def backup_schedule(db: str, args: list[str]) -> None:
-    d = ensure_db_layout(db)
-    if not args:
-        print(f"{CYAN}{BOLD}Backup Schedule Functions ({db}):{RESET}")
-        for line in d["schedule_cfg"].read_text(encoding="utf-8").splitlines():
-            if not line.strip() or "=" not in line: continue
-            name, val = line.split("=", 1)
-            status, _, interval = val.partition(":")
-            pid = d["secrets"] / f"backup_{name}.pid"
-            proc = str(pid_value(pid)) if process_alive(pid) else "Stopped"
-            viewer = d["secrets"] / f"backup_{name}_viewer.pid"
-            viewer_status = "Open" if process_alive(viewer) else "Closed"
-            print(f"  - {CYAN}{name}{RESET} -> Status: {YELLOW}{status}{RESET}, Interval: {interval}, Process: {proc}, Log CLI: {viewer_status}")
-        return
-    if len(args) not in (2, 3): raise ValueError("Usage: backup_schedule <backup|backup_delete> <true|false> [interval]")
-    func, status = args[0], parse_bool(args[1])
-    if func not in ("backup", "backup_delete"): raise ValueError("Function must be 'backup' or 'backup_delete'.")
-    cfg = read_backup_config(db)
-    default = cfg_value(cfg, "default_interval", "1h") if func == "backup" else "1d"
-    interval = args[2] if len(args) == 3 else default
-    parse_interval(interval)
-    entries: dict[str, str] = {}
-    for line in d["schedule_cfg"].read_text(encoding="utf-8", errors="replace").splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1); entries[k.strip()] = v.strip()
-    entries[func] = f"{status}:{interval}"
-    atomic_write_text(d["schedule_cfg"], "".join(f"{k}={v}\n" for k, v in entries.items()), 0o600)
-    pid_file = d["secrets"] / f"backup_{func}.pid"
-    if status == "true":
-        stop_backup_worker(db, func)
-        start_worker(db, func, interval)
-    else:
-        # Disable means stop both the hidden worker and its visible log CLI.
-        stop_backup_worker(db, func)
-        cprint(f"Backup function '{func}' disabled successfully; its worker and log CLI were closed.")
-
-
 def worker_log(message: str) -> None:
     print(f"{GREEN}{message}{RESET}", flush=True)
 
@@ -4441,6 +4602,88 @@ def worker_main(db: str, func: str, interval: int) -> None:
         for sig, handler in previous_handlers.items():
             with contextlib.suppress(Exception): signal.signal(sig, handler)
 
+
+def system_process(db: str | None) -> None:
+    found = False
+    if DB_ROOT.exists():
+        for base in sorted(p for p in DB_ROOT.iterdir() if p.is_dir()):
+            name = base.name
+            for kind in ("public", "secret"):
+                pf = base / "api" / kind / "api.pid"
+                if pf.exists():
+                    if process_alive(pf):
+                        found = True; print(f"  - API Server ({kind}): Database: {name} -> Running, PID: {pid_value(pf)}")
+                    else: remove_managed_pid(pf)
+            for func in ("backup", "backup_delete"):
+                pf = base / "secrets" / f"backup_{func}.pid"
+                if pf.exists():
+                    if process_alive(pf):
+                        found = True; print(f"  - Backup Process: Function: {func}, Database: {name} -> Running, PID: {pid_value(pf)}")
+                    else: remove_managed_pid(pf)
+                viewer = base / "secrets" / f"backup_{func}_viewer.pid"
+                if viewer.exists():
+                    if process_alive(viewer):
+                        found = True; print(f"  - Backup Log CLI: Function: {func}, Database: {name} -> Open, PID: {pid_value(viewer)}")
+                    else: remove_managed_pid(viewer)
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in sorted((path for path in ADDON_ROOT.iterdir() if path.is_dir() and not path.is_symlink()), key=lambda path: path.name.casefold()):
+            pid_file = addon_dir / "worker.pid"
+            if pid_file.exists():
+                if process_alive(pid_file):
+                    meta = {}
+                    with contextlib.suppress(Exception): meta = json.loads(process_meta_path(pid_file).read_text(encoding="utf-8"))
+                    token_state = "verified" if meta.get("token") and process_token_pids(str(meta["token"])) else "unverified"
+                    found = True; print(f"  - Addon Worker: {addon_dir.name} -> Running, PID: {pid_value(pid_file)}, DBM_PROCESS_TOKEN: {token_state}")
+                else: remove_managed_pid(pid_file)
+    if not found: print("  (No active managed processes found)")
+
+
+def system_terminate(force: bool) -> None:
+    if not force:
+        answer = input("Warning: terminate all managed processes and remove 'db_manage'. Proceed? (yes/no): ").strip().lower()
+        if answer != "yes": cprint("Action cancelled.", YELLOW); return
+    if DB_ROOT.exists():
+        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
+            for kind in ("public", "secret"): stop_pid_file(base / "api" / kind / "api.pid")
+            for func in ("backup", "backup_delete"): stop_backup_worker(base.name, func)
+        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
+            emit_webhook_event(base.name, "system.terminated", {"action": "system_terminate"}, wait=True)
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in [p for p in ADDON_ROOT.iterdir() if p.is_dir() and not p.is_symlink()]:
+            stop_pid_file(addon_dir / "worker.pid")
+    shutil.rmtree(ROOT, ignore_errors=True)
+    (ROOT / "database").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (ROOT / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
+    ADDON_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ROOT, 0o700); os.chmod(DB_ROOT, 0o700); os.chmod(ROOT / "runtime", 0o700); os.chmod(ADDON_ROOT, 0o700)
+    cprint("System terminated successfully. Managed processes were stopped and db_manage was restored.")
+    show_cli_banner()
+
+
+def _active_managed_processes() -> list[str]:
+    active: list[str] = []
+    if DB_ROOT.is_dir() and not DB_ROOT.is_symlink():
+        for base in DB_ROOT.iterdir():
+            if not base.is_dir() or base.is_symlink(): continue
+            for api_type in ("public", "secret"):
+                pid_file = base / "api" / api_type / "api.pid"
+                if process_alive(pid_file): active.append(f"API {base.name}/{api_type} (PID {pid_value(pid_file)})")
+            secrets_dir = base / "secrets"
+            if secrets_dir.is_dir() and not secrets_dir.is_symlink():
+                for pid_file in secrets_dir.glob("backup_*.pid"):
+                    if process_alive(pid_file): active.append(f"Backup worker {base.name}/{pid_file.stem} (PID {pid_value(pid_file)})")
+    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
+        for addon_dir in ADDON_ROOT.iterdir():
+            if not addon_dir.is_dir() or addon_dir.is_symlink(): continue
+            pid_file = addon_dir / "worker.pid"
+            if process_alive(pid_file): active.append(f"Addon worker {addon_dir.name} (PID {pid_value(pid_file)})")
+    return active
+
+
+
+# ==========================================================================
+# Database and table storage
+# ==========================================================================
 
 def db_create(args: list[str], event_db: str | None = None) -> None:
     if not args: raise ValueError("Usage: create_database <name>")
@@ -4507,63 +4750,6 @@ def db_rename(args: list[str]) -> None:
         status, interval = schedule_values.get(func, ("false", ""))
         if was_active and status == "true" and interval:
             with contextlib.suppress(Exception): start_worker(new, func, interval)
-
-
-def system_process(db: str | None) -> None:
-    found = False
-    if DB_ROOT.exists():
-        for base in sorted(p for p in DB_ROOT.iterdir() if p.is_dir()):
-            name = base.name
-            for kind in ("public", "secret"):
-                pf = base / "api" / kind / "api.pid"
-                if pf.exists():
-                    if process_alive(pf):
-                        found = True; print(f"  - API Server ({kind}): Database: {name} -> Running, PID: {pid_value(pf)}")
-                    else: remove_managed_pid(pf)
-            for func in ("backup", "backup_delete"):
-                pf = base / "secrets" / f"backup_{func}.pid"
-                if pf.exists():
-                    if process_alive(pf):
-                        found = True; print(f"  - Backup Process: Function: {func}, Database: {name} -> Running, PID: {pid_value(pf)}")
-                    else: remove_managed_pid(pf)
-                viewer = base / "secrets" / f"backup_{func}_viewer.pid"
-                if viewer.exists():
-                    if process_alive(viewer):
-                        found = True; print(f"  - Backup Log CLI: Function: {func}, Database: {name} -> Open, PID: {pid_value(viewer)}")
-                    else: remove_managed_pid(viewer)
-    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
-        for addon_dir in sorted((path for path in ADDON_ROOT.iterdir() if path.is_dir() and not path.is_symlink()), key=lambda path: path.name.casefold()):
-            pid_file = addon_dir / "worker.pid"
-            if pid_file.exists():
-                if process_alive(pid_file):
-                    meta = {}
-                    with contextlib.suppress(Exception): meta = json.loads(process_meta_path(pid_file).read_text(encoding="utf-8"))
-                    token_state = "verified" if meta.get("token") and process_token_pids(str(meta["token"])) else "unverified"
-                    found = True; print(f"  - Addon Worker: {addon_dir.name} -> Running, PID: {pid_value(pid_file)}, DBM_PROCESS_TOKEN: {token_state}")
-                else: remove_managed_pid(pid_file)
-    if not found: print("  (No active managed processes found)")
-
-
-def system_terminate(force: bool) -> None:
-    if not force:
-        answer = input("Warning: terminate all managed processes and remove 'db_manage'. Proceed? (yes/no): ").strip().lower()
-        if answer != "yes": cprint("Action cancelled.", YELLOW); return
-    if DB_ROOT.exists():
-        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
-            for kind in ("public", "secret"): stop_pid_file(base / "api" / kind / "api.pid")
-            for func in ("backup", "backup_delete"): stop_backup_worker(base.name, func)
-        for base in [p for p in DB_ROOT.iterdir() if p.is_dir()]:
-            emit_webhook_event(base.name, "system.terminated", {"action": "system_terminate"}, wait=True)
-    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
-        for addon_dir in [p for p in ADDON_ROOT.iterdir() if p.is_dir() and not p.is_symlink()]:
-            stop_pid_file(addon_dir / "worker.pid")
-    shutil.rmtree(ROOT, ignore_errors=True)
-    (ROOT / "database").mkdir(mode=0o700, parents=True, exist_ok=True)
-    (ROOT / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
-    ADDON_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(ROOT, 0o700); os.chmod(DB_ROOT, 0o700); os.chmod(ROOT / "runtime", 0o700); os.chmod(ADDON_ROOT, 0o700)
-    cprint("System terminated successfully. Managed processes were stopped and db_manage was restored.")
-    show_cli_banner()
 
 
 def table_show(db: str, args: list[str]) -> None:
@@ -4640,6 +4826,7 @@ def table_insert(db: str, args: list[str]) -> None:
         row = _append_mapping_unlocked(folder, cols, mapping)
     values_desc = ", ".join(f"{cols[i]}='{row[i]}'" for i in mapping)
     cprint(f"Table '{table}': appended record ID {row[0]} ({values_desc}).")
+
 
 def table_paths(db: str, table: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     d = ensure_db_layout(db)
@@ -4861,58 +5048,6 @@ def append_record(db: str, table: str, mapping: dict[str, Any]) -> list[str]:
         return _append_mapping_unlocked(folder, cols, col_mapping)
 
 
-def api_append_record(db: str, table: str, values: Any) -> list[str]:
-    """Append an API record under one cross-thread/process critical section.
-
-    The schema read, mapping validation, ID allocation, shard generation and
-    manifest publication happen while the same table lock is held. The storage
-    generation and manifest are written atomically by _commit_rows_unlocked().
-    """
-    folder, _, _ = table_paths(db, table)
-    if not folder.is_dir():
-        raise FileNotFoundError(f"Table '{table}' does not exist.")
-    with table_lock(folder):
-        cols, _, _ = _read_table_unlocked(folder)
-        if isinstance(values, dict):
-            mapping = {str(k): v for k, v in values.items()}
-        elif isinstance(values, list):
-            start = 1 if cols and cols[0] == "id" else 0
-            mapping = {cols[start + i]: value for i, value in enumerate(values)
-                       if start + i < len(cols)}
-        else:
-            raw = clean_cell_value(values)
-            parts = raw.split("|")
-            start = 1 if cols and cols[0] == "id" else 0
-            mapping = {cols[start + i]: value for i, value in enumerate(parts)
-                       if start + i < len(cols)}
-
-        col_mapping: dict[int, str] = {}
-        for column, value in mapping.items():
-            if column not in cols:
-                raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
-            if column == "id":
-                raise ValueError("The primary id column is generated automatically.")
-            col_mapping[cols.index(column)] = clean_cell_value(value)
-        if not col_mapping:
-            raise ValueError("No valid column values were provided.")
-        return _append_mapping_unlocked(folder, cols, col_mapping)
-
-
-def api_delete_record(db: str, table: str, target: str) -> int:
-    """Delete matching API record(s) with flock + atomic manifest publication."""
-    folder, _, _ = table_paths(db, table)
-    if not folder.is_dir():
-        raise FileNotFoundError(f"Table '{table}' does not exist.")
-    with table_lock(folder):
-        cols, rows, _ = _read_table_unlocked(folder)
-        remaining = [row for row in rows
-                     if json.dumps(row, ensure_ascii=False) != target and " ".join(row) != target]
-        removed = len(rows) - len(remaining)
-        if removed:
-            _commit_rows_unlocked(folder, cols, remaining)
-        return removed
-
-
 def read_table(db: str, table: str) -> tuple[list[str], list[list[str]], pathlib.Path]:
     """Read a consistent table snapshot; JSONL cells preserve embedded spaces."""
     folder, _, _ = table_paths(db, table)
@@ -4923,6 +5058,1017 @@ def read_table(db: str, table: str) -> tuple[list[str], list[list[str]], pathlib
         rows = [[str(value) for value in row] for row in rows]
         return cols, rows, data_file
 
+
+def write_table(columns: list[str], rows: list[list[str]], data_file: pathlib.Path) -> None:
+    folder = data_file.parent
+    with table_lock(folder):
+        if not columns: columns = ["id"]
+        atomic_write_text(folder / "columns", "".join(c + "\n" for c in columns), 0o600)
+        _ensure_storage_unlocked(folder, columns)
+        _commit_rows_unlocked(folder, columns, rows)
+
+
+@contextlib.contextmanager
+def edit_table(db: str, table: str):
+    folder, _, data_file = table_paths(db, table)
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist in database '{db}'.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        yield cols, rows, data_file
+        atomic_write_text(folder / "columns", "".join(c + "\n" for c in cols), 0o600)
+        _commit_rows_unlocked(folder, cols, rows)
+
+
+def replace_table_rows(db: str, table: str, cols: list[str], rows: list[list[str]]) -> None:
+    folder, _, _ = table_paths(db, table)
+    with table_lock(folder):
+        _ensure_storage_unlocked(folder, cols)
+        _commit_rows_unlocked(folder, cols, rows)
+
+
+def search_rows(db: str, table: str, column: str, value: str,
+                cols: list[str] | None = None, rows: list[list[str]] | None = None) -> list[list[str]]:
+    folder, _, _ = table_paths(db, table)
+    with table_lock(folder):
+        current_cols, current_rows, _ = _read_table_unlocked(folder)
+        # Always search the same locked snapshot as the index manifest; callers
+        # cannot pass a stale row snapshot from before a concurrent update.
+        if column not in current_cols: raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
+        manifest = _read_manifest_unlocked(folder) or {}
+        index_name = manifest.get("index")
+        if index_name:
+            generation_dir = _storage_paths(folder)[2] / str(manifest["generation"])
+            index_path = generation_dir / index_name
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                ids = set(index.get(column, {}).get(value, []))
+                return [row for row in current_rows if row and int(row[0]) in ids]
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+        idx = current_cols.index(column)
+        return [row for row in current_rows if idx < len(row) and row[idx] == value]
+
+
+def search_table(db: str, args: list[str]) -> None:
+    if len(args) < 3: raise ValueError('Usage: search <table[,table...]> <column> "<value with spaces>"')
+    tables = _csv_names([args[0]])
+    column = args[1]
+    value = " ".join(args[2:])
+    for table in tables:
+        cols, rows = read_table(db, table)[:2]
+        matches = search_rows(db, table, column, value, cols, rows)
+        print(f"{CYAN}{BOLD}Search results: {table}.{column} = '{value}'{RESET}")
+        if not matches:
+            print("  (No matching records)")
+            continue
+        for row in matches:
+            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
+
+
+def index_command(db: str, args: list[str]) -> None:
+    if len(args) != 2: raise ValueError("Usage: index <table> <on|off|rebuild|status>")
+    table, action = args[0], args[1].lower()
+    folder, _, _ = table_paths(db, table)
+    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist.")
+    with table_lock(folder):
+        cols, rows, _ = _read_table_unlocked(folder)
+        marker = folder / ".index_enabled"
+        if action == "status":
+            enabled = _index_enabled_unlocked(folder)
+            manifest = _read_manifest_unlocked(folder) or {}
+            print(f"Index for '{table}': {'enabled' if enabled and manifest.get('index') else 'disabled'}")
+            return
+        if action not in ("on", "off", "rebuild"):
+            raise ValueError("Index action must be on, off, rebuild or status.")
+        atomic_write_text(marker, ("false" if action == "off" else "true") + "\n", 0o600)
+        _commit_rows_unlocked(folder, cols, rows)
+        cprint(f"Index for table '{table}' is now {'disabled' if action == 'off' else 'enabled and rebuilt'}.")
+
+
+def list_databases() -> None:
+    items = sorted(p.name for p in DB_ROOT.iterdir() if p.is_dir() and (p / f"{p.name}.db").is_file()) if DB_ROOT.exists() else []
+    if not items:
+        cprint("Error: No databases exist.", RED)
+        return
+    print(f"{CYAN}{BOLD}Available databases:{RESET}")
+    for name in items:
+        print(f"  - {GREEN}{name}{RESET}")
+
+
+def database_describe(db: str, metadata_only: bool = False) -> None:
+    db = valid_name(db, "database name")
+    if not (db_dir(db) / f"{db}.db").is_file():
+        raise FileNotFoundError(f"Database '{db}' does not exist.")
+    d = ensure_db_layout(db)
+    meta = d["base"] / f"{db}.db"
+    print(f"{CYAN}{BOLD}Database Structure for '{db}':{RESET}")
+    if meta.exists():
+        try:
+            print(json.dumps(json.loads(meta.read_text(encoding="utf-8")), indent=2, ensure_ascii=False))
+        except Exception:
+            print(meta.read_text(encoding="utf-8", errors="replace"))
+    if metadata_only:
+        summaries = [table_metrics(db, folder.name) for folder in sorted(d["tables"].iterdir(), key=lambda item: item.name.casefold()) if folder.is_dir() and not folder.is_symlink()]
+        print(f"\n{CYAN}{BOLD}Table Metrics ({len(summaries)} table(s)){RESET}")
+        _storage_box("TABLE SUMMARY", ["Table", "Records", "Columns", "Index", "Disk Footprint"],
+                     [[item["table"], str(item["record_count"]), str(item["column_count"]), item["index_status"], _format_bytes(item["disk_bytes"])] for item in summaries])
+        return
+    for folder in sorted(p for p in d["tables"].iterdir() if p.is_dir()):
+        cols, rows, _ = read_table(db, folder.name)
+        print(f"\n{CYAN}{BOLD}Table: {folder.name}{RESET}")
+        matrix = [cols] + rows
+        widths = [max(4, *(len(row[i]) for row in matrix)) for i in range(len(cols))]
+        def fmt(row: list[str]) -> str:
+            return "│ " + " │ ".join(row[i].ljust(widths[i]) for i in range(len(cols))) + " │"
+        print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
+        print(fmt(cols))
+        print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
+        if rows:
+            for row in rows:
+                print(fmt(row))
+        else:
+            print(fmt([""] * len(cols)))
+        print("└" + "┴".join("─" * (w + 2) for w in widths) + "┘")
+
+
+def _csv_names(values: list[str]) -> list[str]:
+    return [piece.strip() for value in values for piece in str(value).split(",") if piece.strip()]
+
+
+def table_create(db: str, names: list[str]) -> None:
+    names = _csv_names(names)
+    if not names:
+        raise ValueError("Usage: create_table <name>")
+    d = ensure_db_layout(db)
+    with file_lock(d["base"] / ".schema.lock"):
+        for name in names:
+            folder = d["tables"] / valid_name(name, "table name")
+            if folder.exists():
+                cprint(f"Error: Table '{name}' already exists.", RED)
+                continue
+            folder.mkdir(parents=True)
+            atomic_write_text(folder / "columns", "id\n", 0o600)
+            (folder / "tables").touch()
+            atomic_write_text(folder / ".index_enabled", "true\n", 0o600)
+            atomic_write_text(folder / ".next_id", "1\n", 0o600)
+            cprint(f"Table '{name}' created successfully.")
+
+
+def table_drop(db: str, names: list[str]) -> None:
+    names = _csv_names(names)
+    if not names:
+        raise ValueError("Usage: drop_table <name>")
+    d = ensure_db_layout(db)
+    with file_lock(d["base"] / ".schema.lock"):
+        for name in names:
+            folder = d["tables"] / valid_name(name, "table name")
+            if not folder.is_dir():
+                cprint(f"Error: Table '{name}' does not exist.", RED)
+                continue
+            with table_lock(folder):
+                shutil.rmtree(folder)
+            cprint(f"Table '{name}' dropped successfully.")
+
+
+def table_rename(db: str, args: list[str]) -> None:
+    if len(args) != 2:
+        raise ValueError("Usage: rename_table <name> <newname>")
+    old, new = args
+    d = ensure_db_layout(db)
+    src = d["tables"] / valid_name(old, "table name")
+    dst = d["tables"] / valid_name(new, "table name")
+    with file_lock(d["base"] / ".schema.lock"):
+        if not src.is_dir(): raise FileNotFoundError(f"Table '{old}' does not exist.")
+        if dst.exists(): raise FileExistsError(f"Table '{new}' already exists.")
+        with table_lock(src):
+            src.rename(dst)
+    cprint(f"Table '{old}' renamed to '{new}' successfully.")
+
+
+def column_create(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: create_column <table[,table...]> <column[,column...]>")
+    tables = _csv_names([args[0]])
+    names = _csv_names(args[1:])
+    for table in tables:
+        with edit_table(db, table) as (cols, rows, _):
+            for name in names:
+                valid_name(name, "column name")
+                if name in cols:
+                    cprint(f"Error: Column '{name}' already exists in table '{table}'.", RED)
+                    continue
+                cols.append(name)
+                for row in rows: row.append("")
+                cprint(f"Column '{name}' added to table '{table}'.")
+
+
+def column_drop(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: drop_column <table[,table...]> <column[,column...]>")
+    tables = _csv_names([args[0]])
+    names = _csv_names(args[1:])
+    for table in tables:
+        with edit_table(db, table) as (cols, rows, _):
+            for name in names:
+                if name not in cols: raise ValueError(f"Column '{name}' does not exist in table '{table}'.")
+                if name == "id": raise ValueError("Cannot drop primary id column.")
+                index = cols.index(name)
+                cols.pop(index)
+                for row in rows:
+                    if index < len(row): row.pop(index)
+                cprint(f"Column '{name}' dropped from table '{table}'.")
+
+
+def column_show(db: str, table: str) -> None:
+    for table_name in _csv_names([table]):
+        cols, _, _ = read_table(db, table_name)
+        width = max(15, max((len(c) for c in cols), default=0), len("COLUMNS"))
+        print(f"{CYAN}{BOLD}Columns: {table_name}{RESET}")
+        print("┌" + "─" * (width + 2) + "┐")
+        print("│ " + f"{'COLUMNS':<{width}}" + " │")
+        print("├" + "─" * (width + 2) + "┤")
+        for col in cols: print("│ " + f"{col:<{width}}" + " │")
+        print("└" + "─" * (width + 2) + "┘")
+
+
+def column_rename(db: str, args: list[str]) -> None:
+    if len(args) != 3: raise ValueError("Usage: rename_column <table> <column> <newcolumn>")
+    table, old, new = args
+    valid_name(new, "column name")
+    with edit_table(db, table) as (cols, rows, _):
+        if old not in cols: raise ValueError(f"Column '{old}' does not exist.")
+        if new in cols: raise ValueError(f"Column '{new}' already exists.")
+        cols[cols.index(old)] = new
+    cprint(f"Column '{old}' renamed to '{new}'.")
+
+
+def _parse_select_options(names: list[str]) -> tuple[list[str], int | None, int, list[tuple[str, str]], str | None, bool]:
+    tables: list[str] = []
+    limit = None
+    offset = 0
+    conditions: list[tuple[str, str]] = []
+    order_by = None
+    descending = False
+    index = 0
+    while index < len(names):
+        item = names[index]
+        if item.startswith("--limit="):
+            limit = _parse_page_integer(item.split("=", 1)[1], "limit", None, 100000)
+        elif item == "--limit":
+            raise ValueError("Use --limit=N.")
+        elif item.startswith("--offset="):
+            offset = _parse_page_integer(item.split("=", 1)[1], "offset", 0, 10**9) or 0
+        elif item == "--offset":
+            raise ValueError("Use --offset=N.")
+        elif item.startswith("--where="):
+            condition = item.split("=", 1)[1]
+            if "=" not in condition: raise ValueError('Each --where condition must use --where="<column>=<value>".')
+            column, value = condition.split("=", 1)
+            if not column: raise ValueError("The --where column cannot be empty.")
+            conditions.append((column, value))
+        elif item == "--where":
+            index += 1
+            if index >= len(names) or "=" not in names[index]: raise ValueError('Use --where="<column>=<value>".')
+            column, value = names[index].split("=", 1)
+            if not column: raise ValueError("The --where column cannot be empty.")
+            conditions.append((column, value))
+        elif item.startswith("--order-by="):
+            order_by = item.split("=", 1)[1]
+        elif item == "--order-by":
+            index += 1
+            if index >= len(names): raise ValueError("Use --order-by=<column>.")
+            order_by = names[index]
+        elif item == "--desc":
+            descending = True
+        elif item.startswith("--"):
+            raise ValueError(f"Unknown select_from option: {item}")
+        else:
+            tables.extend(_csv_names([item]))
+        index += 1
+    return tables, limit, offset, conditions, order_by, descending
+
+
+def _apply_select_filters(cols: list[str], rows: list[list[str]], conditions: list[tuple[str, str]],
+                          order_by: str | None, descending: bool) -> list[list[str]]:
+    indexes: list[tuple[int, str]] = []
+    for column, _ in conditions:
+        if column not in cols: raise ValueError(f"Column '{column}' does not exist in the target table.")
+        indexes.append((cols.index(column), column))
+    for column, expected_value in conditions:
+        idx = cols.index(column)
+        rows = [row for row in rows if (row[idx] if idx < len(row) else "") == expected_value]
+    if order_by:
+        if order_by not in cols: raise ValueError(f"Column '{order_by}' does not exist in the target table.")
+        idx = cols.index(order_by)
+        values = [(row[idx] if idx < len(row) else "") for row in rows]
+        nonempty = [value for value in values if value != ""]
+        numeric = bool(nonempty)
+        parsed: dict[str, decimal.Decimal] = {}
+        if numeric:
+            for value in nonempty:
+                try: parsed[value] = decimal.Decimal(value)
+                except decimal.InvalidOperation:
+                    numeric = False
+                    break
+        if numeric:
+            rows = sorted(rows, key=lambda row: (row[idx] == "" if idx < len(row) else True,
+                                                decimal.Decimal(0) if idx >= len(row) or row[idx] == "" else parsed[row[idx]]),
+                          reverse=False)
+            if descending:
+                nonempty_rows = [row for row in rows if idx < len(row) and row[idx] != ""]
+                empty_rows = [row for row in rows if idx >= len(row) or row[idx] == ""]
+                nonempty_rows.reverse()
+                rows = nonempty_rows + empty_rows
+        else:
+            rows = sorted(rows, key=lambda row: (row[idx] if idx < len(row) else "").casefold(), reverse=descending)
+    return rows
+
+
+def select_tables(db: str, names: list[str]) -> None:
+    filtered, limit, offset, conditions, order_by, descending = _parse_select_options(names)
+    if not filtered:
+        raise ValueError('Usage: select_from <table[,table...]> [--where="<column>=<value>"] [--order-by=<column>] [--desc] [--limit=N] [--offset=N]')
+    for name in filtered:
+        cols, rows, _ = read_table(db, name)
+        total = len(rows)
+        rows = _apply_select_filters(cols, rows, conditions, order_by, descending)
+        matched = len(rows)
+        page = rows[offset:offset + limit] if limit is not None else rows[offset:]
+        sort_text = f", order by {order_by}{' DESC' if descending else ' ASC'}" if order_by else ""
+        print(f"{CYAN}{BOLD}Table: {name} ({len(page)} of {matched} matching record(s), {total} total, offset {offset}{sort_text}){RESET}")
+        for row in page:
+            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
+
+
+def update_rows(db: str, args: list[str]) -> None:
+    if len(args) != 4: raise ValueError('Usage: update <table> <column> "<value>" "<newvalue>"')
+    table, col, old, new = args
+    old = clean_cell_value(old)
+    new = clean_cell_value(new)
+    with edit_table(db, table) as (cols, rows, _):
+        if col not in cols: raise ValueError(f"Column '{col}' does not exist.")
+        idx = cols.index(col)
+        count = 0
+        for row in rows:
+            if row[idx] == old:
+                row[idx] = new
+                count += 1
+    cprint(f"Updated {count} record(s).")
+
+
+def delete_rows(db: str, args: list[str]) -> None:
+    if len(args) != 1: raise ValueError("Usage: delete_from <table>")
+    table = args[0]
+    with edit_table(db, table) as (cols, rows, _):
+        count = len(rows)
+        rows.clear()
+    cprint(f"All {count} record(s) deleted from table '{table}'.")
+
+
+def delete_record_rows(db: str, args: list[str]) -> None:
+    if len(args) < 2: raise ValueError("Usage: delete_record <table> <column> <value> OR delete_record <table> <record>")
+    table = args[0]
+    with edit_table(db, table) as (cols, rows, _):
+        if len(args) >= 3 and args[1] in cols:
+            col, target = args[1], " ".join(args[2:])
+            idx = cols.index(col)
+            remaining = [row for row in rows if row[idx] != target]
+            removed = len(rows) - len(remaining)
+            if not removed: raise FileNotFoundError(f"Record not found in column '{col}'.")
+        else:
+            target = " ".join(args[1:])
+            remaining = [row for row in rows if " ".join(row) != target and json.dumps(row, ensure_ascii=False) != target]
+            removed = len(rows) - len(remaining)
+            if not removed: raise FileNotFoundError(f"Record '{target}' not found.")
+        rows[:] = remaining
+    cprint(f"{removed} record(s) deleted from table '{table}'.")
+
+
+
+# ==========================================================================
+# Workspace file system (fs_* commands)
+# ==========================================================================
+
+def _workspace_file_bytes(root: pathlib.Path) -> int:
+    total = 0
+    for item in _regular_tree_entries(root):
+        if item["type"] == "file": total += item["bytes"]
+    return total
+
+
+def _workspace_root(db: str) -> pathlib.Path:
+    db = valid_name(db, "database name")
+    database_dir = DB_ROOT / db
+    database_file = database_dir / f"{db}.db"
+    if ROOT.is_symlink() or DB_ROOT.is_symlink() or database_dir.is_symlink() or database_file.is_symlink():
+        raise PermissionError("The database workspace path must not contain a symbolic-link root.")
+    if db == "none" or not database_file.is_file():
+        raise ValueError("An existing active database is required for workspace file operations.")
+    database_root = DB_ROOT.resolve(strict=True)
+    database_base = database_dir.resolve(strict=True)
+    if not database_base.is_relative_to(database_root):
+        raise PermissionError("The database directory escapes the managed database root.")
+    root = database_dir / "workspace"
+    if root.is_symlink():
+        raise PermissionError("The database workspace root must not be a symbolic link.")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_root = root.resolve(strict=True)
+    if not resolved_root.is_relative_to(database_base):
+        raise PermissionError("The resolved workspace escapes the active database directory.")
+    os.chmod(resolved_root, 0o700)
+    return resolved_root
+
+
+def _workspace_path(db: str, value: str, allow_root: bool = False) -> pathlib.Path:
+    root = _workspace_root(db)
+    raw = str(value).strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError("Workspace paths must be non-empty relative paths using '/' separators.")
+    parts = pathlib.PurePosixPath(raw).parts
+    if any(part in {"..", ""} for part in parts):
+        raise PermissionError("Path traversal is not permitted inside the database workspace.")
+    if not parts or all(part == "." for part in parts):
+        if allow_root:
+            return root
+        raise ValueError("The workspace root cannot be used as an operation target.")
+    current = root
+    for index, part in enumerate(parts):
+        if part == ".":
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise PermissionError(f"Symbolic links are not allowed in managed workspace paths: {raw}")
+        if index < len(parts) - 1 and current.exists() and not current.is_dir():
+            raise NotADirectoryError(f"Workspace path component is not a directory: {part}")
+    resolved = current.resolve(strict=False)
+    if not resolved.is_relative_to(root):
+        raise PermissionError("Resolved path escapes the database workspace boundary.")
+    return current
+
+
+def _workspace_relative(root: pathlib.Path, path: pathlib.Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _workspace_metadata_path(db: str) -> pathlib.Path:
+    root = _workspace_root(db)
+    path = root / _FS_META_NAME
+    if path.is_symlink():
+        raise PermissionError("Workspace metadata must not be a symbolic link.")
+    return path
+
+
+def _workspace_metadata(db: str) -> dict[str, Any]:
+    path = _workspace_metadata_path(db)
+    if not path.exists():
+        return {"format": "custom-db-manager-workspace-metadata", "format_version": 1,
+                "directories": {}, "files": {}}
+    data = _read_json_object(path)
+    if data.get("format") != "custom-db-manager-workspace-metadata" or data.get("format_version") != 1:
+        raise ValueError("Workspace metadata has an unsupported format.")
+    if not isinstance(data.get("directories"), dict) or not isinstance(data.get("files"), dict):
+        raise ValueError("Workspace metadata has an invalid structure.")
+    return data
+
+
+def _workspace_metadata_write(db: str, data: dict[str, Any]) -> None:
+    atomic_write_json(_workspace_metadata_path(db), data, 0o600)
+
+
+def _workspace_meta_get(db: str, kind: str, path: pathlib.Path) -> dict[str, Any]:
+    root = _workspace_root(db)
+    data = _workspace_metadata(db)
+    record = data[kind].get(_workspace_relative(root, path), {})
+    return dict(record) if isinstance(record, dict) else {}
+
+
+def _workspace_meta_set(db: str, kind: str, path: pathlib.Path, key: str, value: Any) -> None:
+    root = _workspace_root(db)
+    data = _workspace_metadata(db)
+    relative = _workspace_relative(root, path)
+    record = data[kind].setdefault(relative, {})
+    record[key] = value
+    record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    _workspace_metadata_write(db, data)
+
+
+def _workspace_meta_remove(db: str, kind: str, path: pathlib.Path) -> None:
+    root = _workspace_root(db)
+    data = _workspace_metadata(db)
+    relative = _workspace_relative(root, path)
+    prefix = relative + "/"
+    for key in list(data[kind]):
+        if key == relative or key.startswith(prefix):
+            data[kind].pop(key, None)
+    _workspace_metadata_write(db, data)
+
+
+def _workspace_meta_move(db: str, kind: str, source: pathlib.Path, target: pathlib.Path) -> None:
+    root = _workspace_root(db)
+    data = _workspace_metadata(db)
+    source_rel = _workspace_relative(root, source)
+    target_rel = _workspace_relative(root, target)
+    prefix = source_rel + "/"
+    changes = []
+    for key, value in list(data[kind].items()):
+        if key == source_rel or key.startswith(prefix):
+            suffix = key[len(source_rel):]
+            changes.append((key, target_rel + suffix, value))
+    for old, new, value in changes:
+        data[kind].pop(old, None)
+        data[kind][new] = value
+    _workspace_metadata_write(db, data)
+
+
+def _workspace_walk(root: pathlib.Path, kind: str) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    for current, dirs_list, files in os.walk(root, topdown=True, followlinks=False):
+        base = pathlib.Path(current)
+        dirs_list[:] = [name for name in dirs_list if not (base / name).is_symlink()]
+        if kind == "directories":
+            found.extend(base / name for name in sorted(dirs_list))
+        else:
+            found.extend(base / name for name in sorted(files)
+                         if name != _FS_META_NAME and not (base / name).is_symlink() and (base / name).is_file())
+    return found
+
+
+def _workspace_tree_bytes(path: pathlib.Path) -> int:
+    total = 0
+    if path.is_file() and not path.is_symlink():
+        return path.stat().st_size
+    if path.is_dir() and not path.is_symlink():
+        for item in _workspace_walk(path, "files"):
+            with contextlib.suppress(OSError):
+                total += item.stat().st_size
+    return total
+
+
+def _workspace_quota_check(db: str, path: pathlib.Path, added_bytes: int = 0) -> None:
+    root = _workspace_root(db)
+    current = path if path.is_dir() else path.parent
+    while current == root or current.is_relative_to(root):
+        if current == root or current.is_dir():
+            meta = _workspace_meta_get(db, "directories", current) if current != root else {}
+            quota = meta.get("quota_bytes")
+            if quota is not None:
+                maximum = int(quota)
+                usage = _workspace_tree_bytes(current)
+                if usage + max(0, added_bytes) > maximum:
+                    raise OSError(f"Workspace quota exceeded for '{_workspace_relative(root, current) or '.'}' ({usage + max(0, added_bytes)} > {maximum} bytes).")
+        if current == root:
+            break
+        current = current.parent
+
+
+def _workspace_parse_flags(args: list[str], allowed: set[str]) -> tuple[list[str], dict[str, Any]]:
+    targets: list[str] = []
+    flags: dict[str, Any] = {}
+    i = 0
+    while i < len(args):
+        item = args[i]
+        if item.startswith("--"):
+            name, sep, value = item.partition("=")
+            if name not in allowed:
+                raise ValueError(f"Unsupported option: {name}")
+            if name in {"--force", "--desc", "--json"}:
+                if sep and value:
+                    raise ValueError(f"{name} does not accept a value.")
+                flags[name[2:].replace("-", "_")] = True
+            else:
+                if not sep:
+                    i += 1
+                    if i >= len(args): raise ValueError(f"{name} requires a value.")
+                    value = args[i]
+                key = name[2:].replace("-", "_")
+                if name == "--replace":
+                    if i + 1 >= len(args): raise ValueError("--replace requires both old and new values.")
+                    flags[key] = (value, args[i + 1])
+                    i += 1
+                else:
+                    flags[key] = value
+        else:
+            targets.append(item)
+        i += 1
+    return targets, flags
+
+
+def _workspace_csv(values: list[str]) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        for item in str(value).split(","):
+            item = item.strip()
+            if item and item not in result:
+                result.append(item)
+    return result
+
+
+def _workspace_record(db: str, path: pathlib.Path, kind: str) -> dict[str, Any]:
+    root = _workspace_root(db)
+    st = path.stat()
+    meta = _workspace_meta_get(db, kind, path)
+    is_dir = path.is_dir()
+    size = _workspace_tree_bytes(path) if is_dir else st.st_size
+    child_files = len(_workspace_walk(path, "files")) if is_dir else 0
+    child_dirs = len(_workspace_walk(path, "directories")) if is_dir else 0
+    return {"path": _workspace_relative(root, path), "name": path.name,
+            "type": "directory" if is_dir else "file", "size_bytes": size,
+            "created_at": dt.datetime.fromtimestamp(st.st_ctime, dt.timezone.utc).isoformat(),
+            "modified_at": dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc).isoformat(),
+            "permissions": oct(st.st_mode & 0o777), "visible": meta.get("visible", True),
+            "sync": meta.get("sync", False), "quota_bytes": meta.get("quota_bytes"),
+            "description": meta.get("description", ""),
+            "file_count": child_files, "directory_count": child_dirs}
+
+
+def _workspace_filter_records(records: list[dict[str, Any]], flags: dict[str, Any]) -> list[dict[str, Any]]:
+    where = flags.get("where")
+    if where:
+        key, sep, value = str(where).partition("=")
+        if not sep or not key:
+            raise ValueError("--where must use key=value.")
+        def matches(record: dict[str, Any]) -> bool:
+            actual = record.get(key)
+            if actual is None: return False
+            return str(actual).casefold() == value.casefold()
+        records = [record for record in records if matches(record)]
+    order_by = flags.get("order_by")
+    if order_by:
+        if not any(order_by in record for record in records):
+            raise ValueError(f"Unknown --order-by field: {order_by}")
+        records.sort(key=lambda record: (record.get(order_by) is None, str(record.get(order_by, "")).casefold()),
+                     reverse=bool(flags.get("desc")))
+    offset = int(flags.get("offset", 0))
+    limit = int(flags["limit"]) if flags.get("limit") is not None else None
+    if offset < 0 or (limit is not None and limit < 0):
+        raise ValueError("--limit and --offset must be non-negative integers.")
+    return records[offset:offset + limit] if limit is not None else records[offset:]
+
+
+def _workspace_emit(db: str, event: str, path: str, **extra: Any) -> None:
+    emit_webhook_event(db, event, {"path": path, **extra})
+
+
+def _workspace_confirm(prompt: str, force: bool) -> bool:
+    if force: return True
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise PermissionError("This operation requires an interactive confirmation or explicit --force.")
+    return input(prompt + " (y/N): ").strip().lower() in {"y", "yes"}
+
+
+def _workspace_config_menu(db: str, command: str, names: list[str], allowed: list[str]) -> int:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return 0
+    kind = "directories" if command == "config_dir" else "files"
+    root = _workspace_root(db)
+    for name in names:
+        path = root if name == "." else _workspace_path(db, name, allow_root=(name == "."))
+        while True:
+            record = _workspace_meta_get(db, kind, path)
+            if path.is_dir():
+                record = {**record, "permissions": oct(path.stat().st_mode & 0o777),
+                          "size_bytes": _workspace_tree_bytes(path)}
+            elif path.is_file():
+                record = {**record, "permissions": oct(path.stat().st_mode & 0o777),
+                          "size_bytes": path.stat().st_size}
+            print("\n==================================================")
+            print(f"{command.replace('_', ' ').upper()} — {'.' if name == '.' else name}")
+            print("==================================================")
+            stat = path.stat()
+            item_type = "Directory" if path.is_dir() else "File" if path.is_file() else "Workspace root"
+            modified = dt.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds")
+            print(f"  Type: {item_type} | Size: {record.get('size_bytes', 0)} bytes | Modified: {modified}")
+            for index, key in enumerate(allowed, 1):
+                print(f"  {index}. {key:<16} {json.dumps(record.get(key), ensure_ascii=False)}")
+            print("  0. Return")
+            choice = input("Select a property to edit [0]: ").strip()
+            if not choice or choice == "0":
+                break
+            if choice.isdigit() and 1 <= int(choice) <= len(allowed):
+                key = allowed[int(choice) - 1]
+            elif choice in allowed:
+                key = choice
+            else:
+                cprint("Invalid property selection.", YELLOW)
+                continue
+            current = record.get(key)
+            entered = input(f"New value for {key} (current: {json.dumps(current, ensure_ascii=False)}; blank cancels; -- clears text): ")
+            if entered == "":
+                continue
+            if entered == "--":
+                entered = ""
+            _fs_command(db, command, [name, key, entered])
+    return 0
+
+
+def _fs_command(db: str, command: str, args: list[str]) -> int:
+    if command not in FS_COMMANDS:
+        return 2
+    root = _workspace_root(db)
+    if command == "create_dir":
+        targets, flags = _workspace_parse_flags(args, {"--force"})
+        names = _workspace_csv(targets)
+        if not names: raise ValueError("Usage: create_dir <dir[,dir...]> [--force]")
+        for name in names:
+            target = _workspace_path(db, name)
+            if target.exists():
+                if target.is_dir() and flags.get("force") and not any(target.iterdir()):
+                    _workspace_meta_remove(db, "directories", target)
+                    _workspace_meta_set(db, "directories", target, "sync", False)
+                    cprint(f"Existing empty directory definition reset: {name}", YELLOW)
+                    continue
+                raise FileExistsError(f"Workspace directory already exists: {name}")
+            target.mkdir(parents=bool(flags.get("force")), exist_ok=False, mode=0o700)
+            _workspace_meta_set(db, "directories", target, "sync", False)
+            _workspace_emit(db, "directory.created", name)
+            cprint(f"Directory created: {name}")
+        return 0
+    if command == "drop_dir":
+        targets, flags = _workspace_parse_flags(args, {"--force"})
+        names = _workspace_csv(targets)
+        if not names: raise ValueError("Usage: drop_dir <dir[,dir...]> [--force]")
+        for name in names:
+            target = _workspace_path(db, name)
+            if not target.is_dir() or target.is_symlink():
+                raise FileNotFoundError(f"Workspace directory does not exist: {name}")
+            if not flags.get("force") and any(target.iterdir()):
+                raise OSError(f"Directory '{name}' is not empty. Use --force for recursive deletion.")
+            if not _workspace_confirm(f"Delete directory '{name}'?", bool(flags.get("force"))):
+                cprint(f"Directory deletion cancelled: {name}", YELLOW)
+                continue
+            if flags.get("force"):
+                shutil.rmtree(target)
+            else:
+                target.rmdir()
+            _workspace_meta_remove(db, "directories", target)
+            _workspace_meta_remove(db, "files", target)
+            _workspace_emit(db, "directory.deleted", name)
+            cprint(f"Directory deleted: {name}")
+        return 0
+    if command in {"move_dir", "rename_dir"}:
+        targets, flags = _workspace_parse_flags(args, {"--force"})
+        if command == "move_dir":
+            if len(targets) != 2: raise ValueError("Usage: move_dir <src[,src...]> <dest> [--force]")
+            sources, dest_name = _workspace_csv([targets[0]]), targets[1]
+        else:
+            if len(targets) != 2: raise ValueError("Usage: rename_dir <old> <new> [--force]")
+            sources, dest_name = [targets[0]], targets[1]
+        destination = _workspace_path(db, dest_name)
+        if len(sources) > 1 and (not destination.exists() or not destination.is_dir()):
+            raise ValueError("A multi-source move requires an existing destination directory.")
+        if destination.exists() and not destination.is_dir():
+            raise NotADirectoryError(f"Destination is not a directory: {dest_name}")
+        for name in sources:
+            source = _workspace_path(db, name)
+            if not source.is_dir() or source.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
+            target = destination / source.name if destination.is_dir() and command == "move_dir" else destination
+            if target == source or source in target.parents: raise ValueError("A directory cannot be moved into itself or one of its descendants.")
+            if target.exists():
+                if not flags.get("force"): raise FileExistsError(f"Destination already exists: {_workspace_relative(root, target)}")
+                if target.is_dir(): shutil.rmtree(target)
+                else: target.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+            _workspace_meta_move(db, "directories", source, target)
+            _workspace_meta_move(db, "files", source, target)
+            event = "directory.moved" if command == "move_dir" else "directory.renamed"
+            _workspace_emit(db, event, _workspace_relative(root, target), source=name)
+            cprint(f"Directory {command.removesuffix('_dir')}d: {name} -> {_workspace_relative(root, target)}")
+        return 0
+    if command == "show_dir":
+        targets, flags = _workspace_parse_flags(args, {"--where", "--order-by", "--desc", "--limit", "--offset", "--json"})
+        names = _workspace_csv(targets)
+        if not names:
+            paths = _workspace_walk(root, "directories")
+        else:
+            paths = []
+            for name in names:
+                path = _workspace_path(db, name)
+                if not path.is_dir() or path.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
+                paths.append(path)
+                paths.extend(_workspace_walk(path, "directories"))
+        records = [_workspace_record(db, path, "directories") for path in paths if path != root]
+        records = _workspace_filter_records(records, flags)
+        if flags.get("json"):
+            print(json.dumps({"status": "success", "database": db, "directories": records}, ensure_ascii=False, indent=2))
+        else:
+            for item in records: print(f"{item['path']}/  {item['size_bytes']} bytes  {item['permissions']}  sync={item['sync']}")
+            if not records: cprint("No directories found.", YELLOW)
+        _workspace_emit(db, "directory.listed", ",".join(names) if names else ".", count=len(records))
+        return 0
+    if command == "config_dir":
+        targets, flags = _workspace_parse_flags(args, {"--sync", "--json"})
+        if len(targets) >= 3:
+            names, key, value = _workspace_csv([targets[0]]), targets[1], targets[2]
+        elif len(targets) == 2:
+            names, key, value = _workspace_csv([targets[0]]), targets[1], None
+        elif len(targets) == 1:
+            names, key, value = _workspace_csv([targets[0]]), None, None
+        else:
+            names, key, value = ["."], None, None
+        if flags.get("sync") is not None:
+            value = str(flags["sync"]).lower()
+            if value not in {"true", "false"}: raise ValueError("--sync must be true or false.")
+            key = "sync"
+        allowed = {"permissions", "visible", "quota_bytes", "sync", "description"}
+        interactive_menu = key is None and flags.get("sync") is None and not flags.get("json")
+        output = []
+        for name in names:
+            path = root if name == "." else _workspace_path(db, name, allow_root=False)
+            if not path.is_dir() or path.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
+            if key is not None:
+                if key not in allowed: raise ValueError(f"Unsupported directory property: {key}")
+                if value is not None:
+                    if key in {"visible", "sync"}: value_out: Any = parse_bool(value)
+                    elif key == "quota_bytes":
+                        value_out = int(value)
+                        if value_out < 0: raise ValueError("quota_bytes must be non-negative.")
+                        if _workspace_tree_bytes(path) > value_out: raise ValueError("The current directory size exceeds the requested quota.")
+                    elif key == "permissions":
+                        if not re.fullmatch(r"0?[0-7]{3}", str(value)): raise ValueError("permissions must be an octal mode such as 700 or 0750.")
+                        value_out = str(value).lstrip("0") or "0"
+                        os.chmod(path, int(value_out, 8))
+                    else: value_out = str(value)
+                    _workspace_meta_set(db, "directories", path, key, value_out)
+                    _workspace_emit(db, "directory.config_updated", name, key=key)
+                record = _workspace_meta_get(db, "directories", path)
+                if value is None: record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": _workspace_tree_bytes(path)}
+            else:
+                record = _workspace_meta_get(db, "directories", path)
+                record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": _workspace_tree_bytes(path)}
+            output.append({"path": "." if path == root else _workspace_relative(root, path), "config": record})
+        if flags.get("json"):
+            print(json.dumps({"status": "success", "database": db, "directories": output}, ensure_ascii=False, indent=2))
+        elif interactive_menu and sys.stdin.isatty() and sys.stdout.isatty():
+            return _workspace_config_menu(db, command, names, ["permissions", "visible", "quota_bytes", "sync", "description"])
+        else:
+            for item in output: print(f"{item['path']}: {json.dumps(item['config'], ensure_ascii=False)}")
+        return 0
+    if command == "create_file":
+        targets, flags = _workspace_parse_flags(args, {"--content", "--force"})
+        names = _workspace_csv(targets)
+        content = flags.get("content", "")
+        if not names: raise ValueError('Usage: create_file <file[,file...]> [--content=\"<data>\"] [--force]')
+        for name in names:
+            target = _workspace_path(db, name)
+            if target.exists() and not flags.get("force"): raise FileExistsError(f"Workspace file already exists: {name}")
+            if target.exists() and not target.is_file(): raise IsADirectoryError(f"Target is not a regular file: {name}")
+            _workspace_quota_check(db, target, len(str(content).encode("utf-8")))
+            if flags.get("force"):
+                target.parent.mkdir(parents=True, exist_ok=True)
+            elif not target.parent.is_dir():
+                raise FileNotFoundError(f"Parent directory does not exist for workspace file: {name}")
+            atomic_write_text(target, str(content), 0o600)
+            _workspace_meta_set(db, "files", target, "sync", False)
+            _workspace_emit(db, "file.created", name, size_bytes=target.stat().st_size)
+            cprint(f"File created: {name}")
+        return 0
+    if command == "drop_file":
+        targets, flags = _workspace_parse_flags(args, {"--force"})
+        names = _workspace_csv(targets)
+        if not names: raise ValueError("Usage: drop_file <file[,file...]> [--force]")
+        for name in names:
+            target = _workspace_path(db, name)
+            if not target.exists():
+                if flags.get("force"):
+                    cprint(f"File not found; ignored: {name}", YELLOW)
+                    continue
+                raise FileNotFoundError(f"Workspace file does not exist: {name}")
+            if not target.is_file() or target.is_symlink(): raise ValueError(f"Target is not a regular file: {name}")
+            if not _workspace_confirm(f"Delete file '{name}'?", bool(flags.get("force"))):
+                cprint(f"File deletion cancelled: {name}", YELLOW)
+                continue
+            target.unlink()
+            _workspace_meta_remove(db, "files", target)
+            _workspace_emit(db, "file.deleted", name)
+            cprint(f"File deleted: {name}")
+        return 0
+    if command in {"move_file", "rename_file"}:
+        targets, flags = _workspace_parse_flags(args, {"--force"})
+        if len(targets) != 2: raise ValueError(f"Usage: {command} <src[,src...]> <dest> [--force]")
+        sources = _workspace_csv([targets[0]])
+        destination = _workspace_path(db, targets[1])
+        if len(sources) > 1 and (not destination.exists() or not destination.is_dir()):
+            raise ValueError("A multi-source move requires an existing destination directory.")
+        for name in sources:
+            source = _workspace_path(db, name)
+            if not source.is_file() or source.is_symlink(): raise FileNotFoundError(f"Workspace file does not exist: {name}")
+            target = destination / source.name if command == "move_file" and destination.is_dir() else destination
+            if target.exists():
+                if not flags.get("force"): raise FileExistsError(f"Destination already exists: {_workspace_relative(root, target)}")
+                if target.is_dir(): raise IsADirectoryError(f"Destination is a directory: {target}")
+                target.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+            _workspace_meta_move(db, "files", source, target)
+            _workspace_emit(db, "file.moved" if command == "move_file" else "file.renamed",
+                            _workspace_relative(root, target), source=name)
+            cprint(f"File {command.removesuffix('_file')}d: {name} -> {_workspace_relative(root, target)}")
+        return 0
+    if command == "show_files":
+        targets, flags = _workspace_parse_flags(args, {"--where", "--order-by", "--desc", "--limit", "--offset", "--json"})
+        names = _workspace_csv(targets)
+        if not names:
+            paths = _workspace_walk(root, "files")
+        else:
+            paths = []
+            for name in names:
+                path = _workspace_path(db, name)
+                if path.is_dir() and not path.is_symlink(): paths.extend(_workspace_walk(path, "files"))
+                elif path.is_file() and not path.is_symlink(): paths.append(path)
+                else: raise FileNotFoundError(f"Workspace file or directory does not exist: {name}")
+        records = [_workspace_record(db, path, "files") for path in paths if path.name != _FS_META_NAME]
+        if names:
+            for record in records:
+                path = _workspace_path(db, record["path"])
+                if path.is_file() and path.stat().st_size <= 65536:
+                    try: record["content"] = path.read_text(encoding="utf-8")
+                    except UnicodeError: record["content"] = None
+        records = _workspace_filter_records(records, flags)
+        if flags.get("json"):
+            print(json.dumps({"status": "success", "database": db, "files": records}, ensure_ascii=False, indent=2))
+        else:
+            for item in records: print(f"{item['path']}  {item['size_bytes']} bytes  {item['permissions']}  sync={item['sync']}")
+            if not records: cprint("No files found.", YELLOW)
+        _workspace_emit(db, "file.listed", ",".join(names) if names else ".", count=len(records))
+        return 0
+    if command == "edit_file":
+        targets, flags = _workspace_parse_flags(args, {"--set", "--append", "--replace", "--force"})
+        names = _workspace_csv(targets)
+        if not names: raise ValueError('Usage: edit_file <file[,file...]> [--set=\"<content>\"] [--append=\"<content>\"] [--replace=\"<old>\" \"<new>\"] [--force]')
+        mutation = next((name for name in ("set", "append", "replace") if name in flags), None)
+        if sum(name in flags for name in ("set", "append", "replace")) > 1:
+            raise ValueError("Use only one of --set, --append, or --replace per command.")
+        if mutation == "replace":
+            old, new = flags["replace"]
+        for name in names:
+            target = _workspace_path(db, name)
+            if not target.is_file() or target.is_symlink(): raise FileNotFoundError(f"Workspace file does not exist: {name}")
+            if mutation:
+                try: existing = target.read_text(encoding="utf-8")
+                except UnicodeError as exc: raise ValueError(f"File is not UTF-8 text: {name}") from exc
+                if mutation == "set": updated = str(flags["set"])
+                elif mutation == "append": updated = existing + str(flags["append"])
+                else:
+                    if old not in existing and not flags.get("force"): raise ValueError(f"Replacement text was not found in '{name}'.")
+                    updated = existing.replace(str(old), str(new))
+                _workspace_quota_check(db, target, max(0, len(updated.encode("utf-8")) - target.stat().st_size))
+                atomic_write_text(target, updated, target.stat().st_mode & 0o777)
+            else:
+                if not sys.stdin.isatty() or not sys.stdout.isatty(): raise PermissionError("edit_file without --set/--append/--replace requires an interactive terminal and $EDITOR.")
+                editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+                subprocess.run(shlex.split(editor) + [str(target)], check=True)
+            _workspace_emit(db, "file.edited", name, size_bytes=target.stat().st_size)
+            cprint(f"File edited: {name}")
+        return 0
+    if command == "config_files":
+        targets, flags = _workspace_parse_flags(args, {"--sync", "--json"})
+        if len(targets) >= 3:
+            names, key, value = _workspace_csv([targets[0]]), targets[1], targets[2]
+        elif len(targets) == 2:
+            names, key, value = _workspace_csv([targets[0]]), targets[1], None
+        elif len(targets) == 1:
+            names, key, value = _workspace_csv([targets[0]]), None, None
+        else:
+            names, key, value = ["."], None, None
+        if flags.get("sync") is not None:
+            value, key = str(flags["sync"]).lower(), "sync"
+            if value not in {"true", "false"}: raise ValueError("--sync must be true or false.")
+        allowed = {"permissions", "visible", "sync", "description", "tags"}
+        interactive_menu = key is None and flags.get("sync") is None and not flags.get("json")
+        output = []
+        for name in names:
+            path = root if name == "." else _workspace_path(db, name)
+            if path != root and (not path.is_file() or path.is_symlink()): raise FileNotFoundError(f"Workspace file does not exist: {name}")
+            if key is not None:
+                if key not in allowed: raise ValueError(f"Unsupported file property: {key}")
+                if value is not None:
+                    if key in {"visible", "sync"}: value_out: Any = parse_bool(value)
+                    elif key == "permissions":
+                        if not re.fullmatch(r"0?[0-7]{3}", str(value)): raise ValueError("permissions must be an octal mode such as 600 or 0640.")
+                        value_out = str(value).lstrip("0") or "0"
+                        os.chmod(path, int(value_out, 8))
+                    elif key == "tags": value_out = [x.strip() for x in str(value).split(",") if x.strip()]
+                    else: value_out = str(value)
+                    _workspace_meta_set(db, "files", path, key, value_out)
+                    _workspace_emit(db, "file.config_updated", name, key=key)
+                record = _workspace_meta_get(db, "files", path)
+            else:
+                record = _workspace_meta_get(db, "files", path)
+            if path.is_file(): record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": path.stat().st_size}
+            output.append({"path": "." if path == root else _workspace_relative(root, path), "config": record})
+        if flags.get("json"):
+            print(json.dumps({"status": "success", "database": db, "files": output}, ensure_ascii=False, indent=2))
+        elif interactive_menu and sys.stdin.isatty() and sys.stdout.isatty():
+            return _workspace_config_menu(db, command, names, ["permissions", "visible", "sync", "description", "tags"])
+        else:
+            for item in output: print(f"{item['path']}: {json.dumps(item['config'], ensure_ascii=False)}")
+        return 0
+    return 2
+
+
+
+# ==========================================================================
+# Data import and export
+# ==========================================================================
 
 def _portable_value(value: Any) -> str:
     if value is None:
@@ -5585,100 +6731,10 @@ def export_database(db: str, args: list[str]) -> None:
         cprint("[EXPORT] API credentials, private keys, runtime files, and backup archives are not included.", YELLOW)
 
 
-def write_table(columns: list[str], rows: list[list[str]], data_file: pathlib.Path) -> None:
-    folder = data_file.parent
-    with table_lock(folder):
-        if not columns: columns = ["id"]
-        atomic_write_text(folder / "columns", "".join(c + "\n" for c in columns), 0o600)
-        _ensure_storage_unlocked(folder, columns)
-        _commit_rows_unlocked(folder, columns, rows)
 
-
-@contextlib.contextmanager
-def edit_table(db: str, table: str):
-    folder, _, data_file = table_paths(db, table)
-    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist in database '{db}'.")
-    with table_lock(folder):
-        cols, rows, _ = _read_table_unlocked(folder)
-        yield cols, rows, data_file
-        atomic_write_text(folder / "columns", "".join(c + "\n" for c in cols), 0o600)
-        _commit_rows_unlocked(folder, cols, rows)
-
-
-def replace_table_rows(db: str, table: str, cols: list[str], rows: list[list[str]]) -> None:
-    folder, _, _ = table_paths(db, table)
-    with table_lock(folder):
-        _ensure_storage_unlocked(folder, cols)
-        _commit_rows_unlocked(folder, cols, rows)
-
-
-def search_rows(db: str, table: str, column: str, value: str,
-                cols: list[str] | None = None, rows: list[list[str]] | None = None) -> list[list[str]]:
-    folder, _, _ = table_paths(db, table)
-    with table_lock(folder):
-        current_cols, current_rows, _ = _read_table_unlocked(folder)
-        # Always search the same locked snapshot as the index manifest; callers
-        # cannot pass a stale row snapshot from before a concurrent update.
-        if column not in current_cols: raise ValueError(f"Column '{column}' does not exist in table '{table}'.")
-        manifest = _read_manifest_unlocked(folder) or {}
-        index_name = manifest.get("index")
-        if index_name:
-            generation_dir = _storage_paths(folder)[2] / str(manifest["generation"])
-            index_path = generation_dir / index_name
-            try:
-                index = json.loads(index_path.read_text(encoding="utf-8"))
-                ids = set(index.get(column, {}).get(value, []))
-                return [row for row in current_rows if row and int(row[0]) in ids]
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                pass
-        idx = current_cols.index(column)
-        return [row for row in current_rows if idx < len(row) and row[idx] == value]
-
-
-def search_table(db: str, args: list[str]) -> None:
-    if len(args) < 3: raise ValueError('Usage: search <table[,table...]> <column> "<value with spaces>"')
-    tables = _csv_names([args[0]])
-    column = args[1]
-    value = " ".join(args[2:])
-    for table in tables:
-        cols, rows = read_table(db, table)[:2]
-        matches = search_rows(db, table, column, value, cols, rows)
-        print(f"{CYAN}{BOLD}Search results: {table}.{column} = '{value}'{RESET}")
-        if not matches:
-            print("  (No matching records)")
-            continue
-        for row in matches:
-            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
-
-
-def index_command(db: str, args: list[str]) -> None:
-    if len(args) != 2: raise ValueError("Usage: index <table> <on|off|rebuild|status>")
-    table, action = args[0], args[1].lower()
-    folder, _, _ = table_paths(db, table)
-    if not folder.is_dir(): raise FileNotFoundError(f"Table '{table}' does not exist.")
-    with table_lock(folder):
-        cols, rows, _ = _read_table_unlocked(folder)
-        marker = folder / ".index_enabled"
-        if action == "status":
-            enabled = _index_enabled_unlocked(folder)
-            manifest = _read_manifest_unlocked(folder) or {}
-            print(f"Index for '{table}': {'enabled' if enabled and manifest.get('index') else 'disabled'}")
-            return
-        if action not in ("on", "off", "rebuild"):
-            raise ValueError("Index action must be on, off, rebuild or status.")
-        atomic_write_text(marker, ("false" if action == "off" else "true") + "\n", 0o600)
-        _commit_rows_unlocked(folder, cols, rows)
-        cprint(f"Index for table '{table}' is now {'disabled' if action == 'off' else 'enabled and rebuilt'}.")
-
-def list_databases() -> None:
-    items = sorted(p.name for p in DB_ROOT.iterdir() if p.is_dir() and (p / f"{p.name}.db").is_file()) if DB_ROOT.exists() else []
-    if not items:
-        cprint("Error: No databases exist.", RED)
-        return
-    print(f"{CYAN}{BOLD}Available databases:{RESET}")
-    for name in items:
-        print(f"  - {GREEN}{name}{RESET}")
-
+# ==========================================================================
+# Storage usage metrics
+# ==========================================================================
 
 def _format_bytes(value: int) -> str:
     units = ("B", "KB", "MB", "GB", "TB")
@@ -5737,13 +6793,6 @@ def table_metrics(db: str, table: str) -> dict[str, Any]:
     return {"table": table, "record_count": len(rows), "column_count": len(columns),
             "index_status": "enabled" if _index_enabled_unlocked(folder) else "disabled",
             "disk_bytes": disk_bytes, "columns": columns}
-
-
-def _workspace_file_bytes(root: pathlib.Path) -> int:
-    total = 0
-    for item in _regular_tree_entries(root):
-        if item["type"] == "file": total += item["bytes"]
-    return total
 
 
 def storage_usage(active_db: str, args: list[str]) -> None:
@@ -5884,322 +6933,10 @@ def storage_usage(active_db: str, args: list[str]) -> None:
                      [[entry["path"], entry["type"], str(entry["bytes"])] for entry in tree])
 
 
-def database_describe(db: str, metadata_only: bool = False) -> None:
-    db = valid_name(db, "database name")
-    if not (db_dir(db) / f"{db}.db").is_file():
-        raise FileNotFoundError(f"Database '{db}' does not exist.")
-    d = ensure_db_layout(db)
-    meta = d["base"] / f"{db}.db"
-    print(f"{CYAN}{BOLD}Database Structure for '{db}':{RESET}")
-    if meta.exists():
-        try:
-            print(json.dumps(json.loads(meta.read_text(encoding="utf-8")), indent=2, ensure_ascii=False))
-        except Exception:
-            print(meta.read_text(encoding="utf-8", errors="replace"))
-    if metadata_only:
-        summaries = [table_metrics(db, folder.name) for folder in sorted(d["tables"].iterdir(), key=lambda item: item.name.casefold()) if folder.is_dir() and not folder.is_symlink()]
-        print(f"\n{CYAN}{BOLD}Table Metrics ({len(summaries)} table(s)){RESET}")
-        _storage_box("TABLE SUMMARY", ["Table", "Records", "Columns", "Index", "Disk Footprint"],
-                     [[item["table"], str(item["record_count"]), str(item["column_count"]), item["index_status"], _format_bytes(item["disk_bytes"])] for item in summaries])
-        return
-    for folder in sorted(p for p in d["tables"].iterdir() if p.is_dir()):
-        cols, rows, _ = read_table(db, folder.name)
-        print(f"\n{CYAN}{BOLD}Table: {folder.name}{RESET}")
-        matrix = [cols] + rows
-        widths = [max(4, *(len(row[i]) for row in matrix)) for i in range(len(cols))]
-        def fmt(row: list[str]) -> str:
-            return "│ " + " │ ".join(row[i].ljust(widths[i]) for i in range(len(cols))) + " │"
-        print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
-        print(fmt(cols))
-        print("├" + "┼".join("─" * (w + 2) for w in widths) + "┤")
-        if rows:
-            for row in rows:
-                print(fmt(row))
-        else:
-            print(fmt([""] * len(cols)))
-        print("└" + "┴".join("─" * (w + 2) for w in widths) + "┘")
 
-
-def _csv_names(values: list[str]) -> list[str]:
-    return [piece.strip() for value in values for piece in str(value).split(",") if piece.strip()]
-
-
-def table_create(db: str, names: list[str]) -> None:
-    names = _csv_names(names)
-    if not names:
-        raise ValueError("Usage: create_table <name>")
-    d = ensure_db_layout(db)
-    with file_lock(d["base"] / ".schema.lock"):
-        for name in names:
-            folder = d["tables"] / valid_name(name, "table name")
-            if folder.exists():
-                cprint(f"Error: Table '{name}' already exists.", RED)
-                continue
-            folder.mkdir(parents=True)
-            atomic_write_text(folder / "columns", "id\n", 0o600)
-            (folder / "tables").touch()
-            atomic_write_text(folder / ".index_enabled", "true\n", 0o600)
-            atomic_write_text(folder / ".next_id", "1\n", 0o600)
-            cprint(f"Table '{name}' created successfully.")
-
-
-def table_drop(db: str, names: list[str]) -> None:
-    names = _csv_names(names)
-    if not names:
-        raise ValueError("Usage: drop_table <name>")
-    d = ensure_db_layout(db)
-    with file_lock(d["base"] / ".schema.lock"):
-        for name in names:
-            folder = d["tables"] / valid_name(name, "table name")
-            if not folder.is_dir():
-                cprint(f"Error: Table '{name}' does not exist.", RED)
-                continue
-            with table_lock(folder):
-                shutil.rmtree(folder)
-            cprint(f"Table '{name}' dropped successfully.")
-
-
-def table_rename(db: str, args: list[str]) -> None:
-    if len(args) != 2:
-        raise ValueError("Usage: rename_table <name> <newname>")
-    old, new = args
-    d = ensure_db_layout(db)
-    src = d["tables"] / valid_name(old, "table name")
-    dst = d["tables"] / valid_name(new, "table name")
-    with file_lock(d["base"] / ".schema.lock"):
-        if not src.is_dir(): raise FileNotFoundError(f"Table '{old}' does not exist.")
-        if dst.exists(): raise FileExistsError(f"Table '{new}' already exists.")
-        with table_lock(src):
-            src.rename(dst)
-    cprint(f"Table '{old}' renamed to '{new}' successfully.")
-def column_create(db: str, args: list[str]) -> None:
-    if len(args) < 2: raise ValueError("Usage: create_column <table[,table...]> <column[,column...]>")
-    tables = _csv_names([args[0]])
-    names = _csv_names(args[1:])
-    for table in tables:
-        with edit_table(db, table) as (cols, rows, _):
-            for name in names:
-                valid_name(name, "column name")
-                if name in cols:
-                    cprint(f"Error: Column '{name}' already exists in table '{table}'.", RED)
-                    continue
-                cols.append(name)
-                for row in rows: row.append("")
-                cprint(f"Column '{name}' added to table '{table}'.")
-
-
-def column_drop(db: str, args: list[str]) -> None:
-    if len(args) < 2: raise ValueError("Usage: drop_column <table[,table...]> <column[,column...]>")
-    tables = _csv_names([args[0]])
-    names = _csv_names(args[1:])
-    for table in tables:
-        with edit_table(db, table) as (cols, rows, _):
-            for name in names:
-                if name not in cols: raise ValueError(f"Column '{name}' does not exist in table '{table}'.")
-                if name == "id": raise ValueError("Cannot drop primary id column.")
-                index = cols.index(name)
-                cols.pop(index)
-                for row in rows:
-                    if index < len(row): row.pop(index)
-                cprint(f"Column '{name}' dropped from table '{table}'.")
-
-
-def column_show(db: str, table: str) -> None:
-    for table_name in _csv_names([table]):
-        cols, _, _ = read_table(db, table_name)
-        width = max(15, max((len(c) for c in cols), default=0), len("COLUMNS"))
-        print(f"{CYAN}{BOLD}Columns: {table_name}{RESET}")
-        print("┌" + "─" * (width + 2) + "┐")
-        print("│ " + f"{'COLUMNS':<{width}}" + " │")
-        print("├" + "─" * (width + 2) + "┤")
-        for col in cols: print("│ " + f"{col:<{width}}" + " │")
-        print("└" + "─" * (width + 2) + "┘")
-
-
-def column_rename(db: str, args: list[str]) -> None:
-    if len(args) != 3: raise ValueError("Usage: rename_column <table> <column> <newcolumn>")
-    table, old, new = args
-    valid_name(new, "column name")
-    with edit_table(db, table) as (cols, rows, _):
-        if old not in cols: raise ValueError(f"Column '{old}' does not exist.")
-        if new in cols: raise ValueError(f"Column '{new}' already exists.")
-        cols[cols.index(old)] = new
-    cprint(f"Column '{old}' renamed to '{new}'.")
-
-def _parse_select_options(names: list[str]) -> tuple[list[str], int | None, int, list[tuple[str, str]], str | None, bool]:
-    tables: list[str] = []
-    limit = None
-    offset = 0
-    conditions: list[tuple[str, str]] = []
-    order_by = None
-    descending = False
-    index = 0
-    while index < len(names):
-        item = names[index]
-        if item.startswith("--limit="):
-            limit = _parse_page_integer(item.split("=", 1)[1], "limit", None, 100000)
-        elif item == "--limit":
-            raise ValueError("Use --limit=N.")
-        elif item.startswith("--offset="):
-            offset = _parse_page_integer(item.split("=", 1)[1], "offset", 0, 10**9) or 0
-        elif item == "--offset":
-            raise ValueError("Use --offset=N.")
-        elif item.startswith("--where="):
-            condition = item.split("=", 1)[1]
-            if "=" not in condition: raise ValueError('Each --where condition must use --where="<column>=<value>".')
-            column, value = condition.split("=", 1)
-            if not column: raise ValueError("The --where column cannot be empty.")
-            conditions.append((column, value))
-        elif item == "--where":
-            index += 1
-            if index >= len(names) or "=" not in names[index]: raise ValueError('Use --where="<column>=<value>".')
-            column, value = names[index].split("=", 1)
-            if not column: raise ValueError("The --where column cannot be empty.")
-            conditions.append((column, value))
-        elif item.startswith("--order-by="):
-            order_by = item.split("=", 1)[1]
-        elif item == "--order-by":
-            index += 1
-            if index >= len(names): raise ValueError("Use --order-by=<column>.")
-            order_by = names[index]
-        elif item == "--desc":
-            descending = True
-        elif item.startswith("--"):
-            raise ValueError(f"Unknown select_from option: {item}")
-        else:
-            tables.extend(_csv_names([item]))
-        index += 1
-    return tables, limit, offset, conditions, order_by, descending
-
-
-def _apply_select_filters(cols: list[str], rows: list[list[str]], conditions: list[tuple[str, str]],
-                          order_by: str | None, descending: bool) -> list[list[str]]:
-    indexes: list[tuple[int, str]] = []
-    for column, _ in conditions:
-        if column not in cols: raise ValueError(f"Column '{column}' does not exist in the target table.")
-        indexes.append((cols.index(column), column))
-    for column, expected_value in conditions:
-        idx = cols.index(column)
-        rows = [row for row in rows if (row[idx] if idx < len(row) else "") == expected_value]
-    if order_by:
-        if order_by not in cols: raise ValueError(f"Column '{order_by}' does not exist in the target table.")
-        idx = cols.index(order_by)
-        values = [(row[idx] if idx < len(row) else "") for row in rows]
-        nonempty = [value for value in values if value != ""]
-        numeric = bool(nonempty)
-        parsed: dict[str, decimal.Decimal] = {}
-        if numeric:
-            for value in nonempty:
-                try: parsed[value] = decimal.Decimal(value)
-                except decimal.InvalidOperation:
-                    numeric = False
-                    break
-        if numeric:
-            rows = sorted(rows, key=lambda row: (row[idx] == "" if idx < len(row) else True,
-                                                decimal.Decimal(0) if idx >= len(row) or row[idx] == "" else parsed[row[idx]]),
-                          reverse=False)
-            if descending:
-                nonempty_rows = [row for row in rows if idx < len(row) and row[idx] != ""]
-                empty_rows = [row for row in rows if idx >= len(row) or row[idx] == ""]
-                nonempty_rows.reverse()
-                rows = nonempty_rows + empty_rows
-        else:
-            rows = sorted(rows, key=lambda row: (row[idx] if idx < len(row) else "").casefold(), reverse=descending)
-    return rows
-
-
-def select_tables(db: str, names: list[str]) -> None:
-    filtered, limit, offset, conditions, order_by, descending = _parse_select_options(names)
-    if not filtered:
-        raise ValueError('Usage: select_from <table[,table...]> [--where="<column>=<value>"] [--order-by=<column>] [--desc] [--limit=N] [--offset=N]')
-    for name in filtered:
-        cols, rows, _ = read_table(db, name)
-        total = len(rows)
-        rows = _apply_select_filters(cols, rows, conditions, order_by, descending)
-        matched = len(rows)
-        page = rows[offset:offset + limit] if limit is not None else rows[offset:]
-        sort_text = f", order by {order_by}{' DESC' if descending else ' ASC'}" if order_by else ""
-        print(f"{CYAN}{BOLD}Table: {name} ({len(page)} of {matched} matching record(s), {total} total, offset {offset}{sort_text}){RESET}")
-        for row in page:
-            print("  " + json.dumps(dict(zip(cols, row)), ensure_ascii=False))
-
-
-def update_rows(db: str, args: list[str]) -> None:
-    if len(args) != 4: raise ValueError('Usage: update <table> <column> "<value>" "<newvalue>"')
-    table, col, old, new = args
-    old = clean_cell_value(old)
-    new = clean_cell_value(new)
-    with edit_table(db, table) as (cols, rows, _):
-        if col not in cols: raise ValueError(f"Column '{col}' does not exist.")
-        idx = cols.index(col)
-        count = 0
-        for row in rows:
-            if row[idx] == old:
-                row[idx] = new
-                count += 1
-    cprint(f"Updated {count} record(s).")
-
-def delete_rows(db: str, args: list[str]) -> None:
-    if len(args) != 1: raise ValueError("Usage: delete_from <table>")
-    table = args[0]
-    with edit_table(db, table) as (cols, rows, _):
-        count = len(rows)
-        rows.clear()
-    cprint(f"All {count} record(s) deleted from table '{table}'.")
-
-def delete_record_rows(db: str, args: list[str]) -> None:
-    if len(args) < 2: raise ValueError("Usage: delete_record <table> <column> <value> OR delete_record <table> <record>")
-    table = args[0]
-    with edit_table(db, table) as (cols, rows, _):
-        if len(args) >= 3 and args[1] in cols:
-            col, target = args[1], " ".join(args[2:])
-            idx = cols.index(col)
-            remaining = [row for row in rows if row[idx] != target]
-            removed = len(rows) - len(remaining)
-            if not removed: raise FileNotFoundError(f"Record not found in column '{col}'.")
-        else:
-            target = " ".join(args[1:])
-            remaining = [row for row in rows if " ".join(row) != target and json.dumps(row, ensure_ascii=False) != target]
-            removed = len(rows) - len(remaining)
-            if not removed: raise FileNotFoundError(f"Record '{target}' not found.")
-        rows[:] = remaining
-    cprint(f"{removed} record(s) deleted from table '{table}'.")
-
-def api_permissions_command(db: str, args: list[str]) -> None:
-    d = ensure_db_layout(db)
-    path = d["api"] / "public" / "permissions.cfg"
-    defaults = {"show_tables": "false", "dump_db": "false", "select_from": "false", "insert_into": "false",
-                "create_table": "false", "drop_table": "false", "delete_from": "false", "delete_record": "false",
-                "create_column": "false", "drop_column": "false", "show_columns": "false", "rename_column": "false",
-                "update": "false", "rename_table": "false", "show_columns": "false", "search": "false", "index": "false",
-                "import": "false", "export": "false", "backup": "false", "backups": "false", "backup_restore": "false",
-                "backup_delete": "false", "backup_schedule": "false", "backup_configs": "false", "api_status": "false",
-                "api_start": "false", "api_stop": "false", "api_delete": "false", "api_setup": "false", "api_edit": "false",
-                "api_permissions": "false", "api_key": "false", "webhook_setup": "false",
-                "webhook_status": "false", "webhook_start": "false", "webhook_stop": "false", "webhook_delete": "false",
-                "webhook_configs": "false", "webhook_test": "false", "webhook_edit": "false", "webhook_events": "false",
-                "webhook_secret": "false", "system_process": "false", "describe": "false", "webhook_list": "false",
-                "create_dir": "false", "drop_dir": "false", "move_dir": "false", "rename_dir": "false",
-                "show_dir": "false", "config_dir": "false", "create_file": "false", "drop_file": "false",
-                "move_file": "false", "rename_file": "false", "show_files": "false", "edit_file": "false",
-                "config_files": "false"}
-    current = defaults.copy(); current.update(read_kv(path))
-    if not args:
-        print(f"{CYAN}{BOLD}Public API Permissions for '{db}':{RESET}")
-        for key, val in current.items(): print(f"  - {CYAN}{key}{RESET}: {YELLOW}{val}{RESET}")
-        return
-    if len(args) != 2: raise ValueError("Usage: api_permissions <permission> <true|false>")
-    name, value = args
-    if name not in defaults: raise ValueError(f"Permission '{name}' does not exist.")
-    current[name] = parse_bool(value)
-    write_kv(path, current, 0o600)
-    cprint(f"Permission '{name}' updated successfully to '{value}'.")
-
-
-_ADDON_READ_COMMANDS = {"describe", "dump_db", "show_tables", "show_columns", "select_from", "search"}
-_ADDON_WRITE_COMMANDS = {"insert_into", "update", "delete_from", "delete_record", "create_table", "drop_table",
-                        "rename_table", "create_column", "drop_column", "rename_column"}
-
+# ==========================================================================
+# Addons and the native addon runtime
+# ==========================================================================
 
 def _addon_id(value: str) -> str:
     value = str(value).strip()
@@ -6995,13 +7732,6 @@ class _NativeNamespace:
         if name.startswith("_") or name not in self.values:
             raise AttributeError(f"Native action '{name}' is not available.")
         return self.values[name]
-
-
-_NATIVE_TOKEN_RE = re.compile(
-    r"(?P<space>\s+)|(?P<comment>\#[^\n]*)|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')|"
-    r"(?P<number>\d+(?:\.\d+)?)|(?P<identifier>[A-Za-z_][A-Za-z0-9_]*)|"
-    r"(?P<operator>==|!=|<=|>=|&&|\|\||\*\*|//|[{}()\[\],;:.=+*/%<>!-])"
-)
 
 
 def _native_tokens(source: str) -> list[str]:
@@ -8337,623 +9067,22 @@ def addon_worker_main(addon_id: str, token: str) -> int:
         remove_managed_pid(pid_path, token)
 
 
-FS_COMMANDS = {
-    "create_dir", "drop_dir", "move_dir", "rename_dir", "show_dir", "config_dir",
-    "create_file", "drop_file", "move_file", "rename_file", "show_files", "edit_file", "config_files",
-}
-_FS_META_NAME = ".cdbm_fs_metadata.json"
-_FS_QUERY_FLAGS = {"--where", "--order-by", "--limit", "--offset"}
+
+# ==========================================================================
+# Command dispatch and entry point
+# ==========================================================================
+
+def parse_args(raw: str) -> list[str]:
+    # '&' is retained as a legacy separator; normal whitespace is also accepted.
+    raw = raw.replace("&", " ")
+    try: return shlex.split(raw)
+    except ValueError: return raw.split()
 
 
-def _workspace_root(db: str) -> pathlib.Path:
-    db = valid_name(db, "database name")
-    database_dir = DB_ROOT / db
-    database_file = database_dir / f"{db}.db"
-    if ROOT.is_symlink() or DB_ROOT.is_symlink() or database_dir.is_symlink() or database_file.is_symlink():
-        raise PermissionError("The database workspace path must not contain a symbolic-link root.")
-    if db == "none" or not database_file.is_file():
-        raise ValueError("An existing active database is required for workspace file operations.")
-    database_root = DB_ROOT.resolve(strict=True)
-    database_base = database_dir.resolve(strict=True)
-    if not database_base.is_relative_to(database_root):
-        raise PermissionError("The database directory escapes the managed database root.")
-    root = database_dir / "workspace"
-    if root.is_symlink():
-        raise PermissionError("The database workspace root must not be a symbolic link.")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved_root = root.resolve(strict=True)
-    if not resolved_root.is_relative_to(database_base):
-        raise PermissionError("The resolved workspace escapes the active database directory.")
-    os.chmod(resolved_root, 0o700)
-    return resolved_root
-
-
-def _workspace_path(db: str, value: str, allow_root: bool = False) -> pathlib.Path:
-    root = _workspace_root(db)
-    raw = str(value).strip()
-    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
-        raise ValueError("Workspace paths must be non-empty relative paths using '/' separators.")
-    parts = pathlib.PurePosixPath(raw).parts
-    if any(part in {"..", ""} for part in parts):
-        raise PermissionError("Path traversal is not permitted inside the database workspace.")
-    if not parts or all(part == "." for part in parts):
-        if allow_root:
-            return root
-        raise ValueError("The workspace root cannot be used as an operation target.")
-    current = root
-    for index, part in enumerate(parts):
-        if part == ".":
-            continue
-        current = current / part
-        if current.is_symlink():
-            raise PermissionError(f"Symbolic links are not allowed in managed workspace paths: {raw}")
-        if index < len(parts) - 1 and current.exists() and not current.is_dir():
-            raise NotADirectoryError(f"Workspace path component is not a directory: {part}")
-    resolved = current.resolve(strict=False)
-    if not resolved.is_relative_to(root):
-        raise PermissionError("Resolved path escapes the database workspace boundary.")
-    return current
-
-
-def _workspace_relative(root: pathlib.Path, path: pathlib.Path) -> str:
-    return path.relative_to(root).as_posix()
-
-
-def _workspace_metadata_path(db: str) -> pathlib.Path:
-    root = _workspace_root(db)
-    path = root / _FS_META_NAME
-    if path.is_symlink():
-        raise PermissionError("Workspace metadata must not be a symbolic link.")
-    return path
-
-
-def _workspace_metadata(db: str) -> dict[str, Any]:
-    path = _workspace_metadata_path(db)
-    if not path.exists():
-        return {"format": "custom-db-manager-workspace-metadata", "format_version": 1,
-                "directories": {}, "files": {}}
-    data = _read_json_object(path)
-    if data.get("format") != "custom-db-manager-workspace-metadata" or data.get("format_version") != 1:
-        raise ValueError("Workspace metadata has an unsupported format.")
-    if not isinstance(data.get("directories"), dict) or not isinstance(data.get("files"), dict):
-        raise ValueError("Workspace metadata has an invalid structure.")
-    return data
-
-
-def _workspace_metadata_write(db: str, data: dict[str, Any]) -> None:
-    atomic_write_json(_workspace_metadata_path(db), data, 0o600)
-
-
-def _workspace_meta_get(db: str, kind: str, path: pathlib.Path) -> dict[str, Any]:
-    root = _workspace_root(db)
-    data = _workspace_metadata(db)
-    record = data[kind].get(_workspace_relative(root, path), {})
-    return dict(record) if isinstance(record, dict) else {}
-
-
-def _workspace_meta_set(db: str, kind: str, path: pathlib.Path, key: str, value: Any) -> None:
-    root = _workspace_root(db)
-    data = _workspace_metadata(db)
-    relative = _workspace_relative(root, path)
-    record = data[kind].setdefault(relative, {})
-    record[key] = value
-    record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    _workspace_metadata_write(db, data)
-
-
-def _workspace_meta_remove(db: str, kind: str, path: pathlib.Path) -> None:
-    root = _workspace_root(db)
-    data = _workspace_metadata(db)
-    relative = _workspace_relative(root, path)
-    prefix = relative + "/"
-    for key in list(data[kind]):
-        if key == relative or key.startswith(prefix):
-            data[kind].pop(key, None)
-    _workspace_metadata_write(db, data)
-
-
-def _workspace_meta_move(db: str, kind: str, source: pathlib.Path, target: pathlib.Path) -> None:
-    root = _workspace_root(db)
-    data = _workspace_metadata(db)
-    source_rel = _workspace_relative(root, source)
-    target_rel = _workspace_relative(root, target)
-    prefix = source_rel + "/"
-    changes = []
-    for key, value in list(data[kind].items()):
-        if key == source_rel or key.startswith(prefix):
-            suffix = key[len(source_rel):]
-            changes.append((key, target_rel + suffix, value))
-    for old, new, value in changes:
-        data[kind].pop(old, None)
-        data[kind][new] = value
-    _workspace_metadata_write(db, data)
-
-
-def _workspace_walk(root: pathlib.Path, kind: str) -> list[pathlib.Path]:
-    found: list[pathlib.Path] = []
-    for current, dirs_list, files in os.walk(root, topdown=True, followlinks=False):
-        base = pathlib.Path(current)
-        dirs_list[:] = [name for name in dirs_list if not (base / name).is_symlink()]
-        if kind == "directories":
-            found.extend(base / name for name in sorted(dirs_list))
-        else:
-            found.extend(base / name for name in sorted(files)
-                         if name != _FS_META_NAME and not (base / name).is_symlink() and (base / name).is_file())
-    return found
-
-
-def _workspace_tree_bytes(path: pathlib.Path) -> int:
-    total = 0
-    if path.is_file() and not path.is_symlink():
-        return path.stat().st_size
-    if path.is_dir() and not path.is_symlink():
-        for item in _workspace_walk(path, "files"):
-            with contextlib.suppress(OSError):
-                total += item.stat().st_size
-    return total
-
-
-def _workspace_quota_check(db: str, path: pathlib.Path, added_bytes: int = 0) -> None:
-    root = _workspace_root(db)
-    current = path if path.is_dir() else path.parent
-    while current == root or current.is_relative_to(root):
-        if current == root or current.is_dir():
-            meta = _workspace_meta_get(db, "directories", current) if current != root else {}
-            quota = meta.get("quota_bytes")
-            if quota is not None:
-                maximum = int(quota)
-                usage = _workspace_tree_bytes(current)
-                if usage + max(0, added_bytes) > maximum:
-                    raise OSError(f"Workspace quota exceeded for '{_workspace_relative(root, current) or '.'}' ({usage + max(0, added_bytes)} > {maximum} bytes).")
-        if current == root:
-            break
-        current = current.parent
-
-
-def _workspace_parse_flags(args: list[str], allowed: set[str]) -> tuple[list[str], dict[str, Any]]:
-    targets: list[str] = []
-    flags: dict[str, Any] = {}
-    i = 0
-    while i < len(args):
-        item = args[i]
-        if item.startswith("--"):
-            name, sep, value = item.partition("=")
-            if name not in allowed:
-                raise ValueError(f"Unsupported option: {name}")
-            if name in {"--force", "--desc", "--json"}:
-                if sep and value:
-                    raise ValueError(f"{name} does not accept a value.")
-                flags[name[2:].replace("-", "_")] = True
-            else:
-                if not sep:
-                    i += 1
-                    if i >= len(args): raise ValueError(f"{name} requires a value.")
-                    value = args[i]
-                key = name[2:].replace("-", "_")
-                if name == "--replace":
-                    if i + 1 >= len(args): raise ValueError("--replace requires both old and new values.")
-                    flags[key] = (value, args[i + 1])
-                    i += 1
-                else:
-                    flags[key] = value
-        else:
-            targets.append(item)
-        i += 1
-    return targets, flags
-
-
-def _workspace_csv(values: list[str]) -> list[str]:
-    result: list[str] = []
-    for value in values:
-        for item in str(value).split(","):
-            item = item.strip()
-            if item and item not in result:
-                result.append(item)
-    return result
-
-
-def _workspace_record(db: str, path: pathlib.Path, kind: str) -> dict[str, Any]:
-    root = _workspace_root(db)
-    st = path.stat()
-    meta = _workspace_meta_get(db, kind, path)
-    is_dir = path.is_dir()
-    size = _workspace_tree_bytes(path) if is_dir else st.st_size
-    child_files = len(_workspace_walk(path, "files")) if is_dir else 0
-    child_dirs = len(_workspace_walk(path, "directories")) if is_dir else 0
-    return {"path": _workspace_relative(root, path), "name": path.name,
-            "type": "directory" if is_dir else "file", "size_bytes": size,
-            "created_at": dt.datetime.fromtimestamp(st.st_ctime, dt.timezone.utc).isoformat(),
-            "modified_at": dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc).isoformat(),
-            "permissions": oct(st.st_mode & 0o777), "visible": meta.get("visible", True),
-            "sync": meta.get("sync", False), "quota_bytes": meta.get("quota_bytes"),
-            "description": meta.get("description", ""),
-            "file_count": child_files, "directory_count": child_dirs}
-
-
-def _workspace_filter_records(records: list[dict[str, Any]], flags: dict[str, Any]) -> list[dict[str, Any]]:
-    where = flags.get("where")
-    if where:
-        key, sep, value = str(where).partition("=")
-        if not sep or not key:
-            raise ValueError("--where must use key=value.")
-        def matches(record: dict[str, Any]) -> bool:
-            actual = record.get(key)
-            if actual is None: return False
-            return str(actual).casefold() == value.casefold()
-        records = [record for record in records if matches(record)]
-    order_by = flags.get("order_by")
-    if order_by:
-        if not any(order_by in record for record in records):
-            raise ValueError(f"Unknown --order-by field: {order_by}")
-        records.sort(key=lambda record: (record.get(order_by) is None, str(record.get(order_by, "")).casefold()),
-                     reverse=bool(flags.get("desc")))
-    offset = int(flags.get("offset", 0))
-    limit = int(flags["limit"]) if flags.get("limit") is not None else None
-    if offset < 0 or (limit is not None and limit < 0):
-        raise ValueError("--limit and --offset must be non-negative integers.")
-    return records[offset:offset + limit] if limit is not None else records[offset:]
-
-
-def _workspace_emit(db: str, event: str, path: str, **extra: Any) -> None:
-    emit_webhook_event(db, event, {"path": path, **extra})
-
-
-def _workspace_confirm(prompt: str, force: bool) -> bool:
-    if force: return True
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise PermissionError("This operation requires an interactive confirmation or explicit --force.")
-    return input(prompt + " (y/N): ").strip().lower() in {"y", "yes"}
-
-
-def _workspace_config_menu(db: str, command: str, names: list[str], allowed: list[str]) -> int:
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return 0
-    kind = "directories" if command == "config_dir" else "files"
-    root = _workspace_root(db)
-    for name in names:
-        path = root if name == "." else _workspace_path(db, name, allow_root=(name == "."))
-        while True:
-            record = _workspace_meta_get(db, kind, path)
-            if path.is_dir():
-                record = {**record, "permissions": oct(path.stat().st_mode & 0o777),
-                          "size_bytes": _workspace_tree_bytes(path)}
-            elif path.is_file():
-                record = {**record, "permissions": oct(path.stat().st_mode & 0o777),
-                          "size_bytes": path.stat().st_size}
-            print("\n==================================================")
-            print(f"{command.replace('_', ' ').upper()} — {'.' if name == '.' else name}")
-            print("==================================================")
-            stat = path.stat()
-            item_type = "Directory" if path.is_dir() else "File" if path.is_file() else "Workspace root"
-            modified = dt.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds")
-            print(f"  Type: {item_type} | Size: {record.get('size_bytes', 0)} bytes | Modified: {modified}")
-            for index, key in enumerate(allowed, 1):
-                print(f"  {index}. {key:<16} {json.dumps(record.get(key), ensure_ascii=False)}")
-            print("  0. Return")
-            choice = input("Select a property to edit [0]: ").strip()
-            if not choice or choice == "0":
-                break
-            if choice.isdigit() and 1 <= int(choice) <= len(allowed):
-                key = allowed[int(choice) - 1]
-            elif choice in allowed:
-                key = choice
-            else:
-                cprint("Invalid property selection.", YELLOW)
-                continue
-            current = record.get(key)
-            entered = input(f"New value for {key} (current: {json.dumps(current, ensure_ascii=False)}; blank cancels; -- clears text): ")
-            if entered == "":
-                continue
-            if entered == "--":
-                entered = ""
-            _fs_command(db, command, [name, key, entered])
-    return 0
-
-
-def _fs_command(db: str, command: str, args: list[str]) -> int:
-    if command not in FS_COMMANDS:
-        return 2
-    root = _workspace_root(db)
-    if command == "create_dir":
-        targets, flags = _workspace_parse_flags(args, {"--force"})
-        names = _workspace_csv(targets)
-        if not names: raise ValueError("Usage: create_dir <dir[,dir...]> [--force]")
-        for name in names:
-            target = _workspace_path(db, name)
-            if target.exists():
-                if target.is_dir() and flags.get("force") and not any(target.iterdir()):
-                    _workspace_meta_remove(db, "directories", target)
-                    _workspace_meta_set(db, "directories", target, "sync", False)
-                    cprint(f"Existing empty directory definition reset: {name}", YELLOW)
-                    continue
-                raise FileExistsError(f"Workspace directory already exists: {name}")
-            target.mkdir(parents=bool(flags.get("force")), exist_ok=False, mode=0o700)
-            _workspace_meta_set(db, "directories", target, "sync", False)
-            _workspace_emit(db, "directory.created", name)
-            cprint(f"Directory created: {name}")
-        return 0
-    if command == "drop_dir":
-        targets, flags = _workspace_parse_flags(args, {"--force"})
-        names = _workspace_csv(targets)
-        if not names: raise ValueError("Usage: drop_dir <dir[,dir...]> [--force]")
-        for name in names:
-            target = _workspace_path(db, name)
-            if not target.is_dir() or target.is_symlink():
-                raise FileNotFoundError(f"Workspace directory does not exist: {name}")
-            if not flags.get("force") and any(target.iterdir()):
-                raise OSError(f"Directory '{name}' is not empty. Use --force for recursive deletion.")
-            if not _workspace_confirm(f"Delete directory '{name}'?", bool(flags.get("force"))):
-                cprint(f"Directory deletion cancelled: {name}", YELLOW)
-                continue
-            if flags.get("force"):
-                shutil.rmtree(target)
-            else:
-                target.rmdir()
-            _workspace_meta_remove(db, "directories", target)
-            _workspace_meta_remove(db, "files", target)
-            _workspace_emit(db, "directory.deleted", name)
-            cprint(f"Directory deleted: {name}")
-        return 0
-    if command in {"move_dir", "rename_dir"}:
-        targets, flags = _workspace_parse_flags(args, {"--force"})
-        if command == "move_dir":
-            if len(targets) != 2: raise ValueError("Usage: move_dir <src[,src...]> <dest> [--force]")
-            sources, dest_name = _workspace_csv([targets[0]]), targets[1]
-        else:
-            if len(targets) != 2: raise ValueError("Usage: rename_dir <old> <new> [--force]")
-            sources, dest_name = [targets[0]], targets[1]
-        destination = _workspace_path(db, dest_name)
-        if len(sources) > 1 and (not destination.exists() or not destination.is_dir()):
-            raise ValueError("A multi-source move requires an existing destination directory.")
-        if destination.exists() and not destination.is_dir():
-            raise NotADirectoryError(f"Destination is not a directory: {dest_name}")
-        for name in sources:
-            source = _workspace_path(db, name)
-            if not source.is_dir() or source.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
-            target = destination / source.name if destination.is_dir() and command == "move_dir" else destination
-            if target == source or source in target.parents: raise ValueError("A directory cannot be moved into itself or one of its descendants.")
-            if target.exists():
-                if not flags.get("force"): raise FileExistsError(f"Destination already exists: {_workspace_relative(root, target)}")
-                if target.is_dir(): shutil.rmtree(target)
-                else: target.unlink()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            _workspace_meta_move(db, "directories", source, target)
-            _workspace_meta_move(db, "files", source, target)
-            event = "directory.moved" if command == "move_dir" else "directory.renamed"
-            _workspace_emit(db, event, _workspace_relative(root, target), source=name)
-            cprint(f"Directory {command.removesuffix('_dir')}d: {name} -> {_workspace_relative(root, target)}")
-        return 0
-    if command == "show_dir":
-        targets, flags = _workspace_parse_flags(args, {"--where", "--order-by", "--desc", "--limit", "--offset", "--json"})
-        names = _workspace_csv(targets)
-        if not names:
-            paths = _workspace_walk(root, "directories")
-        else:
-            paths = []
-            for name in names:
-                path = _workspace_path(db, name)
-                if not path.is_dir() or path.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
-                paths.append(path)
-                paths.extend(_workspace_walk(path, "directories"))
-        records = [_workspace_record(db, path, "directories") for path in paths if path != root]
-        records = _workspace_filter_records(records, flags)
-        if flags.get("json"):
-            print(json.dumps({"status": "success", "database": db, "directories": records}, ensure_ascii=False, indent=2))
-        else:
-            for item in records: print(f"{item['path']}/  {item['size_bytes']} bytes  {item['permissions']}  sync={item['sync']}")
-            if not records: cprint("No directories found.", YELLOW)
-        _workspace_emit(db, "directory.listed", ",".join(names) if names else ".", count=len(records))
-        return 0
-    if command == "config_dir":
-        targets, flags = _workspace_parse_flags(args, {"--sync", "--json"})
-        if len(targets) >= 3:
-            names, key, value = _workspace_csv([targets[0]]), targets[1], targets[2]
-        elif len(targets) == 2:
-            names, key, value = _workspace_csv([targets[0]]), targets[1], None
-        elif len(targets) == 1:
-            names, key, value = _workspace_csv([targets[0]]), None, None
-        else:
-            names, key, value = ["."], None, None
-        if flags.get("sync") is not None:
-            value = str(flags["sync"]).lower()
-            if value not in {"true", "false"}: raise ValueError("--sync must be true or false.")
-            key = "sync"
-        allowed = {"permissions", "visible", "quota_bytes", "sync", "description"}
-        interactive_menu = key is None and flags.get("sync") is None and not flags.get("json")
-        output = []
-        for name in names:
-            path = root if name == "." else _workspace_path(db, name, allow_root=False)
-            if not path.is_dir() or path.is_symlink(): raise FileNotFoundError(f"Workspace directory does not exist: {name}")
-            if key is not None:
-                if key not in allowed: raise ValueError(f"Unsupported directory property: {key}")
-                if value is not None:
-                    if key in {"visible", "sync"}: value_out: Any = parse_bool(value)
-                    elif key == "quota_bytes":
-                        value_out = int(value)
-                        if value_out < 0: raise ValueError("quota_bytes must be non-negative.")
-                        if _workspace_tree_bytes(path) > value_out: raise ValueError("The current directory size exceeds the requested quota.")
-                    elif key == "permissions":
-                        if not re.fullmatch(r"0?[0-7]{3}", str(value)): raise ValueError("permissions must be an octal mode such as 700 or 0750.")
-                        value_out = str(value).lstrip("0") or "0"
-                        os.chmod(path, int(value_out, 8))
-                    else: value_out = str(value)
-                    _workspace_meta_set(db, "directories", path, key, value_out)
-                    _workspace_emit(db, "directory.config_updated", name, key=key)
-                record = _workspace_meta_get(db, "directories", path)
-                if value is None: record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": _workspace_tree_bytes(path)}
-            else:
-                record = _workspace_meta_get(db, "directories", path)
-                record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": _workspace_tree_bytes(path)}
-            output.append({"path": "." if path == root else _workspace_relative(root, path), "config": record})
-        if flags.get("json"):
-            print(json.dumps({"status": "success", "database": db, "directories": output}, ensure_ascii=False, indent=2))
-        elif interactive_menu and sys.stdin.isatty() and sys.stdout.isatty():
-            return _workspace_config_menu(db, command, names, ["permissions", "visible", "quota_bytes", "sync", "description"])
-        else:
-            for item in output: print(f"{item['path']}: {json.dumps(item['config'], ensure_ascii=False)}")
-        return 0
-    if command == "create_file":
-        targets, flags = _workspace_parse_flags(args, {"--content", "--force"})
-        names = _workspace_csv(targets)
-        content = flags.get("content", "")
-        if not names: raise ValueError('Usage: create_file <file[,file...]> [--content=\"<data>\"] [--force]')
-        for name in names:
-            target = _workspace_path(db, name)
-            if target.exists() and not flags.get("force"): raise FileExistsError(f"Workspace file already exists: {name}")
-            if target.exists() and not target.is_file(): raise IsADirectoryError(f"Target is not a regular file: {name}")
-            _workspace_quota_check(db, target, len(str(content).encode("utf-8")))
-            if flags.get("force"):
-                target.parent.mkdir(parents=True, exist_ok=True)
-            elif not target.parent.is_dir():
-                raise FileNotFoundError(f"Parent directory does not exist for workspace file: {name}")
-            atomic_write_text(target, str(content), 0o600)
-            _workspace_meta_set(db, "files", target, "sync", False)
-            _workspace_emit(db, "file.created", name, size_bytes=target.stat().st_size)
-            cprint(f"File created: {name}")
-        return 0
-    if command == "drop_file":
-        targets, flags = _workspace_parse_flags(args, {"--force"})
-        names = _workspace_csv(targets)
-        if not names: raise ValueError("Usage: drop_file <file[,file...]> [--force]")
-        for name in names:
-            target = _workspace_path(db, name)
-            if not target.exists():
-                if flags.get("force"):
-                    cprint(f"File not found; ignored: {name}", YELLOW)
-                    continue
-                raise FileNotFoundError(f"Workspace file does not exist: {name}")
-            if not target.is_file() or target.is_symlink(): raise ValueError(f"Target is not a regular file: {name}")
-            if not _workspace_confirm(f"Delete file '{name}'?", bool(flags.get("force"))):
-                cprint(f"File deletion cancelled: {name}", YELLOW)
-                continue
-            target.unlink()
-            _workspace_meta_remove(db, "files", target)
-            _workspace_emit(db, "file.deleted", name)
-            cprint(f"File deleted: {name}")
-        return 0
-    if command in {"move_file", "rename_file"}:
-        targets, flags = _workspace_parse_flags(args, {"--force"})
-        if len(targets) != 2: raise ValueError(f"Usage: {command} <src[,src...]> <dest> [--force]")
-        sources = _workspace_csv([targets[0]])
-        destination = _workspace_path(db, targets[1])
-        if len(sources) > 1 and (not destination.exists() or not destination.is_dir()):
-            raise ValueError("A multi-source move requires an existing destination directory.")
-        for name in sources:
-            source = _workspace_path(db, name)
-            if not source.is_file() or source.is_symlink(): raise FileNotFoundError(f"Workspace file does not exist: {name}")
-            target = destination / source.name if command == "move_file" and destination.is_dir() else destination
-            if target.exists():
-                if not flags.get("force"): raise FileExistsError(f"Destination already exists: {_workspace_relative(root, target)}")
-                if target.is_dir(): raise IsADirectoryError(f"Destination is a directory: {target}")
-                target.unlink()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            _workspace_meta_move(db, "files", source, target)
-            _workspace_emit(db, "file.moved" if command == "move_file" else "file.renamed",
-                            _workspace_relative(root, target), source=name)
-            cprint(f"File {command.removesuffix('_file')}d: {name} -> {_workspace_relative(root, target)}")
-        return 0
-    if command == "show_files":
-        targets, flags = _workspace_parse_flags(args, {"--where", "--order-by", "--desc", "--limit", "--offset", "--json"})
-        names = _workspace_csv(targets)
-        if not names:
-            paths = _workspace_walk(root, "files")
-        else:
-            paths = []
-            for name in names:
-                path = _workspace_path(db, name)
-                if path.is_dir() and not path.is_symlink(): paths.extend(_workspace_walk(path, "files"))
-                elif path.is_file() and not path.is_symlink(): paths.append(path)
-                else: raise FileNotFoundError(f"Workspace file or directory does not exist: {name}")
-        records = [_workspace_record(db, path, "files") for path in paths if path.name != _FS_META_NAME]
-        if names:
-            for record in records:
-                path = _workspace_path(db, record["path"])
-                if path.is_file() and path.stat().st_size <= 65536:
-                    try: record["content"] = path.read_text(encoding="utf-8")
-                    except UnicodeError: record["content"] = None
-        records = _workspace_filter_records(records, flags)
-        if flags.get("json"):
-            print(json.dumps({"status": "success", "database": db, "files": records}, ensure_ascii=False, indent=2))
-        else:
-            for item in records: print(f"{item['path']}  {item['size_bytes']} bytes  {item['permissions']}  sync={item['sync']}")
-            if not records: cprint("No files found.", YELLOW)
-        _workspace_emit(db, "file.listed", ",".join(names) if names else ".", count=len(records))
-        return 0
-    if command == "edit_file":
-        targets, flags = _workspace_parse_flags(args, {"--set", "--append", "--replace", "--force"})
-        names = _workspace_csv(targets)
-        if not names: raise ValueError('Usage: edit_file <file[,file...]> [--set=\"<content>\"] [--append=\"<content>\"] [--replace=\"<old>\" \"<new>\"] [--force]')
-        mutation = next((name for name in ("set", "append", "replace") if name in flags), None)
-        if sum(name in flags for name in ("set", "append", "replace")) > 1:
-            raise ValueError("Use only one of --set, --append, or --replace per command.")
-        if mutation == "replace":
-            old, new = flags["replace"]
-        for name in names:
-            target = _workspace_path(db, name)
-            if not target.is_file() or target.is_symlink(): raise FileNotFoundError(f"Workspace file does not exist: {name}")
-            if mutation:
-                try: existing = target.read_text(encoding="utf-8")
-                except UnicodeError as exc: raise ValueError(f"File is not UTF-8 text: {name}") from exc
-                if mutation == "set": updated = str(flags["set"])
-                elif mutation == "append": updated = existing + str(flags["append"])
-                else:
-                    if old not in existing and not flags.get("force"): raise ValueError(f"Replacement text was not found in '{name}'.")
-                    updated = existing.replace(str(old), str(new))
-                _workspace_quota_check(db, target, max(0, len(updated.encode("utf-8")) - target.stat().st_size))
-                atomic_write_text(target, updated, target.stat().st_mode & 0o777)
-            else:
-                if not sys.stdin.isatty() or not sys.stdout.isatty(): raise PermissionError("edit_file without --set/--append/--replace requires an interactive terminal and $EDITOR.")
-                editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
-                subprocess.run(shlex.split(editor) + [str(target)], check=True)
-            _workspace_emit(db, "file.edited", name, size_bytes=target.stat().st_size)
-            cprint(f"File edited: {name}")
-        return 0
-    if command == "config_files":
-        targets, flags = _workspace_parse_flags(args, {"--sync", "--json"})
-        if len(targets) >= 3:
-            names, key, value = _workspace_csv([targets[0]]), targets[1], targets[2]
-        elif len(targets) == 2:
-            names, key, value = _workspace_csv([targets[0]]), targets[1], None
-        elif len(targets) == 1:
-            names, key, value = _workspace_csv([targets[0]]), None, None
-        else:
-            names, key, value = ["."], None, None
-        if flags.get("sync") is not None:
-            value, key = str(flags["sync"]).lower(), "sync"
-            if value not in {"true", "false"}: raise ValueError("--sync must be true or false.")
-        allowed = {"permissions", "visible", "sync", "description", "tags"}
-        interactive_menu = key is None and flags.get("sync") is None and not flags.get("json")
-        output = []
-        for name in names:
-            path = root if name == "." else _workspace_path(db, name)
-            if path != root and (not path.is_file() or path.is_symlink()): raise FileNotFoundError(f"Workspace file does not exist: {name}")
-            if key is not None:
-                if key not in allowed: raise ValueError(f"Unsupported file property: {key}")
-                if value is not None:
-                    if key in {"visible", "sync"}: value_out: Any = parse_bool(value)
-                    elif key == "permissions":
-                        if not re.fullmatch(r"0?[0-7]{3}", str(value)): raise ValueError("permissions must be an octal mode such as 600 or 0640.")
-                        value_out = str(value).lstrip("0") or "0"
-                        os.chmod(path, int(value_out, 8))
-                    elif key == "tags": value_out = [x.strip() for x in str(value).split(",") if x.strip()]
-                    else: value_out = str(value)
-                    _workspace_meta_set(db, "files", path, key, value_out)
-                    _workspace_emit(db, "file.config_updated", name, key=key)
-                record = _workspace_meta_get(db, "files", path)
-            else:
-                record = _workspace_meta_get(db, "files", path)
-            if path.is_file(): record = {**record, "permissions": oct(path.stat().st_mode & 0o777), "size_bytes": path.stat().st_size}
-            output.append({"path": "." if path == root else _workspace_relative(root, path), "config": record})
-        if flags.get("json"):
-            print(json.dumps({"status": "success", "database": db, "files": output}, ensure_ascii=False, indent=2))
-        elif interactive_menu and sys.stdin.isatty() and sys.stdout.isatty():
-            return _workspace_config_menu(db, command, names, ["permissions", "visible", "sync", "description", "tags"])
-        else:
-            for item in output: print(f"{item['path']}: {json.dumps(item['config'], ensure_ascii=False)}")
-        return 0
-    return 2
+def prompt_value(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    value = input(f"{label}{suffix}: ").strip()
+    return value or default
 
 
 def _dispatch_command(db: str, command: str, raw_args: str) -> int:
@@ -9575,26 +9704,6 @@ def _auto_repair_workspace() -> None:
         with contextlib.suppress(Exception): addon_discover()
 
 
-def _active_managed_processes() -> list[str]:
-    active: list[str] = []
-    if DB_ROOT.is_dir() and not DB_ROOT.is_symlink():
-        for base in DB_ROOT.iterdir():
-            if not base.is_dir() or base.is_symlink(): continue
-            for api_type in ("public", "secret"):
-                pid_file = base / "api" / api_type / "api.pid"
-                if process_alive(pid_file): active.append(f"API {base.name}/{api_type} (PID {pid_value(pid_file)})")
-            secrets_dir = base / "secrets"
-            if secrets_dir.is_dir() and not secrets_dir.is_symlink():
-                for pid_file in secrets_dir.glob("backup_*.pid"):
-                    if process_alive(pid_file): active.append(f"Backup worker {base.name}/{pid_file.stem} (PID {pid_value(pid_file)})")
-    if ADDON_ROOT.is_dir() and not ADDON_ROOT.is_symlink():
-        for addon_dir in ADDON_ROOT.iterdir():
-            if not addon_dir.is_dir() or addon_dir.is_symlink(): continue
-            pid_file = addon_dir / "worker.pid"
-            if process_alive(pid_file): active.append(f"Addon worker {addon_dir.name} (PID {pid_value(pid_file)})")
-    return active
-
-
 def _start_background_auto_repair() -> threading.Event | None:
     if SHELL_SCRIPT.name != "cdbm":
         return None
@@ -9684,11 +9793,15 @@ def main() -> int:
     return dispatch(sys.argv[1], sys.argv[2], sys.argv[3])
 
 
+
+# ==========================================================================
+# Entry point
+# ==========================================================================
+
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
         raise SystemExit(130)
-
 #__DBM_PYTHON_END__
 __DB_MANAGER_PYTHON_PAYLOAD__
