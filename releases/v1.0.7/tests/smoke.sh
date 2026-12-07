@@ -27,6 +27,10 @@ out=$(readlink -f -- "$2") || exit 2
 work=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$work"' EXIT
 cp -- "$src" "$work/customdb.sh" || exit 1
+# Builds that ship the Python package keep it in lib/ next to the script.
+if [ -d "$(dirname -- "$src")/lib" ]; then
+    cp -R -- "$(dirname -- "$src")/lib" "$work/lib" || exit 1
+fi
 
 cat > "$work/commands.txt" <<'CMDS'
 help --page=1
@@ -92,7 +96,8 @@ CMDS
       -e 's/[0-9]{8}[-_][0-9]{6}/<TS>/g' \
       -e 's/[0-9a-f]{32,}/<HEX>/g' \
       -e "s#$work#<WORK>#g" \
-      -e '/<WORK> .*KB/d' \
+      -e 's/[0-9.]+ KB +│ <TS>/<SIZE> │ <TS>/' \
+      -e '/<WORK> .*B \(/d' \
   > "$out"
 
 status=$?
