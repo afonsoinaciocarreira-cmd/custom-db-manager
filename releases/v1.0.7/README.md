@@ -4,7 +4,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.0.7-blue.svg)](https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/releases/tag/v1.0.7)
 [![Runtime](https://img.shields.io/badge/runtime-Bash%20%2B%20Python-3776AB.svg)](https://www.gnu.org/software/bash/)
-[![Architecture](https://img.shields.io/badge/architecture-single--file-success.svg)](#architecture)
+[![Architecture](https://img.shields.io/badge/architecture-bash%20%2B%20package-success.svg)](#architecture)
 [![Remote Access](https://img.shields.io/badge/remote%20access-CDBM%20%2B%20HTTPS-0A7B83.svg)](#external-database-connections)
 [![Webhooks](https://img.shields.io/badge/webhooks-HMAC--SHA256-orange.svg)](#webhooks)
 [![Addons](https://img.shields.io/badge/addons-native%20%2B%20legacy-8A2BE2.svg)](#addons-and-custom-addon-development)
@@ -75,7 +75,7 @@ The application does not require a separate Python module, a third-party Python 
 
 - Existing database storage, commands, APIs, webhook flows, backups, external connections, legacy addon packages, and the `.cdbm-addon` package envelope remain supported.
 - The native addon language, permission checks, execution authorization, and database-selection consent checks remain in effect. Terminal separation is a process/UI isolation improvement, not an operating-system security sandbox.
-- The official release package consists of `customdb.sh`, `README.md`, and `SECURITY.md`.
+- The official release package consists of `customdb.sh`, the `lib/cdbm/` Python package, `README.md`, and `SECURITY.md`.
 
 ---
 
@@ -91,7 +91,7 @@ Custom DB Manager is not a SQL server, SQL parser, distributed database, or high
 
 ## Key Capabilities
 
-- Single-file Bash CLI with embedded Python service code.
+- Bash CLI with a modular Python service package in `lib/cdbm/`.
 - Per-database file-based storage and isolated configuration.
 - Interactive command prompt with Readline history and context-aware completion.
 - Non-interactive command execution for scripts, scheduled tasks, and automation.
@@ -119,15 +119,15 @@ Custom DB Manager is not a SQL server, SQL parser, distributed database, or high
 
 ## Architecture
 
-The distributed program is `customdb.sh`. Bash provides the interactive shell, startup flow, Readline bindings, lifecycle flags, root resolution, and process entry points. Python source is embedded between internal payload markers and extracted when the program or one of its managed child processes starts.
+The distributed program is `customdb.sh` plus the Python package in `lib/cdbm/`. Bash provides the interactive shell, startup flow, Readline bindings, lifecycle flags, root resolution, and process entry points. Bash starts the package with `python3 -m cdbm`, with `lib/` on `PYTHONPATH`; the package is not installed into the system Python.
 
-The Python layer is responsible for storage operations, locks, encrypted secret-file access, import/export, backup handling, webhooks, addon validation and execution, the native addon interpreter, package building, managed addon workers, HTTP APIs, storage inspection, and remote authorization. API servers, backup workers, webhook-delivery workers, and addon workers relaunch the same single-file executable. The installed command is named `cdbm`; no separate Python module is installed.
+The Python layer is responsible for storage operations, locks, encrypted secret-file access, import/export, backup handling, webhooks, addon validation and execution, the native addon interpreter, package building, managed addon workers, HTTP APIs, storage inspection, and remote authorization. API servers, backup workers, webhook-delivery workers, and addon workers relaunch the Bash driver, which starts the package again. The installed command `cdbm` finds its package in `<prefix>/share/custom-db-manager/lib/`, next to its `bin/` directory.
 
 The installed `cdbm` executable resolves its project root before processing a command and changes to that directory. The installer stores the canonical absolute path in a sidecar file adjacent to the executable (`cdbm.root`). The sidecar is written with mode `0600`. The `db_manage/` workspace and project-level addon directories are therefore anchored to the installation's recorded project root, not to whichever directory happened to launch `cdbm`.
 
 When `customdb.sh` is run directly from a repository checkout, the nearest ancestor containing `.git` or a `releases/` directory is treated as the project root. A standalone copy outside a repository uses the directory containing the script. An older installed `cdbm` without a root sidecar initializes a stable fallback under `${XDG_DATA_HOME:-$HOME/.local/share}/custom-db-manager`; existing workspaces in former caller directories are not automatically moved.
 
-The Bash and Python layers form one self-contained program. The API server, backup workers, webhook workers, and addon workers invoke the same script and inherit the resolved project root. No external `.py` source module is needed at runtime.
+The Bash driver and the `cdbm` package form one program. The API server, backup workers, webhook workers, and addon workers invoke the same driver and inherit the resolved project root. The package must stay with the driver: the checkout's `lib/` directory, or the installed share directory.
 
 ## Requirements
 
@@ -144,14 +144,11 @@ No third-party Python packages are required. Process supervision, file locking, 
 
 ### Standalone script
 
-Download the v1.0.7 release script:
+Get the v1.0.7 release. The script needs its `lib/cdbm/` package, so take the whole release directory from the tag (the repository's source archives omit `releases/`):
 
 ```bash
-mkdir -p ~/custom-db-manager
-cd ~/custom-db-manager
-curl -fsSL \
-  https://raw.githubusercontent.com/afonsoinaciocarreira-cmd/custom-db-manager/refs/tags/v1.0.7/releases/v1.0.7/customdb.sh \
-  -o customdb.sh
+git clone --depth 1 --branch v1.0.7 https://github.com/afonsoinaciocarreira-cmd/custom-db-manager.git
+cd custom-db-manager/releases/v1.0.7
 chmod 700 customdb.sh
 ./customdb.sh
 ```
@@ -175,8 +172,8 @@ cdbm --repair
 cdbm --uninstall
 ```
 
-- `--install` installs or replaces the `cdbm` executable, records the resolved project root, and configures PATH.
-- `--update` queries the latest published GitHub release, compares semantic versions, validates the downloaded single-file payload, and atomically updates the installed executable. Git is not required.
+- `--install` installs or replaces the `cdbm` executable and its `lib/cdbm/` package, records the resolved project root, and configures PATH.
+- `--update` queries the latest published GitHub release, compares semantic versions, downloads the release's script and `lib/cdbm/` package, validates both, and then replaces the installed executable and package. Git is not required.
 - `--repair` validates and restores the executable, permissions, PATH configuration, and `db_manage/` workspace structure. It preserves an existing root sidecar.
 - `--uninstall` removes the installed executable, its root sidecar, and the PATH block managed by the installer. It preserves `db_manage/` and all database data.
 
