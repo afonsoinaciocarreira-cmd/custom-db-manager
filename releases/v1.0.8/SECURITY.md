@@ -5,7 +5,7 @@
 **Primary source file:** `customdb.sh`
 **Architecture:** Single-file Bash application with embedded Python service layer
 **Review scope:** Local storage, CLI input/history, lifecycle installation and updating, project-root persistence, local secret encryption, workspace directory and file operations, filesystem path resolution, HTTP API and production response filtering, webhooks and the complete event-selector catalogue, backups and exports, `.cdbm` remote authorization, external-connection execution, automatic workspace repair, `.cdbm-addon` package validation, native addon interpretation, legacy Python addon execution, package building and source archival, isolated addon CLI sessions, and addon secret storage.
-**Source baseline:** The supplied read-only `customdb.sh` snapshot declares `APP_VERSION="1.0.7"`. This v1.0.8 documentation revision does not modify or assert a changed executable.
+**Source baseline:** Functional engine logic remains unchanged from v1.0.7; customdb.sh (APP_VERSION="1.0.8") was updated solely for version alignment and documentation consistency.
 
 ---
 ## Supported Versions
@@ -14,10 +14,10 @@ Security fixes are intended for the current supported release. Users should upda
 
 | Version | Security support |
 |---|---|
-| `1.0.8` | Current release (documentation-only) |
+| `1.0.8` | Current release |
 | `1.0.7` and earlier | Upgrade recommended; no new fixes guaranteed |
 
-This policy's `1.0.8` designation identifies the documentation release. The code snapshot reviewed for this update still reports application `APP_VERSION` `1.0.7`.
+This policy's `1.0.8` designation aligns the documentation release with the updated `APP_VERSION` `1.0.8` identifier in `customdb.sh`, while the underlying functional engine logic remains unchanged from `v1.0.7`.
 
 ## Reporting a Vulnerability
 
@@ -55,7 +55,7 @@ The application stores database data under `db_manage/database/<database>/`. Sen
 
 The installed `cdbm` executable resolves its canonical project root before processing commands and changes its working directory to that location. The installer stores the absolute root path in a sidecar file adjacent to the binary (`/usr/local/bin/cdbm.root` for a root installation or `~/.local/bin/cdbm.root` for an unprivileged installation). The sidecar is written with mode `0600`; it should be writable only by the account or administrator that controls the executable. Do not replace it with an untrusted path or a symbolic link.
 
-A standalone script in a repository resolves the nearest ancestor containing `.git` or a `releases/` directory. A standalone copy outside a repository uses the directory containing the script. For an older installed `cdbm` without a root sidecar, the reviewed v1.0.7 source uses `${XDG_DATA_HOME:-$HOME/.local/share}/custom-db-manager` as a stable fallback. The program does not infer a historical working directory or automatically migrate old `db_manage/` directories from arbitrary locations.
+A standalone script in a repository resolves the nearest ancestor containing `.git` or a `releases/` directory. A standalone copy outside a repository uses the directory containing the script. For an older installed `cdbm` without a root sidecar, the reviewed v source uses `${XDG_DATA_HOME:-$HOME/.local/share}/custom-db-manager` as a stable fallback. The program does not infer a historical working directory or automatically migrate old `db_manage/` directories from arbitrary locations.
 
 Before using a legacy workspace with this fallback, move the intended data to the resolved root while the application is stopped and preserve an independent backup.
 
@@ -145,7 +145,7 @@ The native interpreter enforces a maximum recursion depth, instruction/evaluatio
 
 Before execution, `addon_start` validates the package and registry checksum, displays the addon ID, runtime, and complete permissions/capabilities list, and asks the operator to authorize execution. If authorization is declined or no interactive TTY is available, the runtime is not started.
 
-The `addon.cli` permission is valid only for native packages. Initializing `cli.open()` requires an active input and output TTY. In the reviewed v1.0.7 source baseline, the parent CLI starts a separate terminal emulator process for the addon session, or a new tmux window when no supported terminal emulator is available. The addon process revalidates the enabled package and checksum and performs the existing database-selection preflight in its own terminal.
+The `addon.cli` permission is valid only for native packages. Initializing `cli.open()` requires an active input and output TTY. In the reviewed v source baseline, the parent CLI starts a separate terminal emulator process for the addon session, or a new tmux window when no supported terminal emulator is available. The addon process revalidates the enabled package and checksum and performs the existing database-selection preflight in its own terminal.
 
 If there is no separate terminal launcher or tmux session, startup fails without taking over the parent terminal. When `cli.open(default_db)` requests automatic database selection, the engine performs a preflight inspection before executing the addon entrypoint. A highlighted warning identifies the requesting addon and target database, and a separate explicit confirmation is required. If the user declines, initialization is cancelled and the previous database context remains unchanged.
 
@@ -167,7 +167,7 @@ Webhook deliveries use HTTPS or HTTP destinations configured by the operator. Wh
 
 Webhook configuration supports a bounded retry count and timeout. Delivery errors and response status are written to `webhooks.log`. Webhook URLs are outbound network destinations. Only configure endpoints that are trusted and reachable by the server, and apply network egress restrictions appropriate to the deployment. The program does not provide a complete network-layer SSRF defence for arbitrary operator-configured destinations.
 
-The webhook event catalogue and selector parser are not interchangeable concepts. The v1.0.7 source contains individual `directory.*` and `file.*` events but rejects `directory.*` and `file.*` as group wildcard selectors. The global `*` and exact workspace event identifiers remain available. Table-scoped subscriptions use `event:<table_name>` and match the `table` field in the event data payload. Review the README's complete Webhooks table before choosing subscriptions; do not rely on a dotted table suffix or unsupported group wildcard.
+The webhook event catalogue and selector parser are not interchangeable concepts. The v source contains individual `directory.*` and `file.*` events but rejects `directory.*` and `file.*` as group wildcard selectors. The global `*` and exact workspace event identifiers remain available. Table-scoped subscriptions use `event:<table_name>` and match the `table` field in the event data payload. Review the README's complete Webhooks table before choosing subscriptions; do not rely on a dotted table suffix or unsupported group wildcard.
 
 Workspace audit events contain resource names and operation metadata. Do not put secret values in paths, descriptions, tags, or webhook-visible metadata. Local event logs are writable by the application account and are not immutable audit records.
 
