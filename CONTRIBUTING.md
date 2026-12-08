@@ -289,7 +289,7 @@ Serious security violations, malicious submissions, deliberate abuse, or attempt
 If anything in these rules is unclear, do not guess and do not submit code based on an assumption. Contact the company's support team by email or through the official WhatsApp channel **before making the change or opening the pull request**. This is the expected way to clarify requirements and avoid violating a rule unintentionally.
 
 Email: [afonso.inacio.carreira@gmail.com](mailto:afonso.inacio.carreira@gmail.com)  
-WhatsApp: [Official Custom DB Manager community and support](SEU_LINK_DO_WHATSAPP)
+WhatsApp: [Official Custom DB Manager community and support](https://chat.whatsapp.com/K3v44QEMqhXD37Yhtg0iQq)
 
 When requesting guidance, describe the intended change, the affected part of the application, the tests you plan to run, and any uncertainty about the rules. Never send passwords, API keys, private keys, production records, or other confidential data to support channels.
 
@@ -306,7 +306,7 @@ This process is mandatory for all code contributions. It exists to protect the a
 ---
 
 <p align="center">
-  <a href="SEU_LINK_DO_WHATSAPP">
+  <a href="https://chat.whatsapp.com/K3v44QEMqhXD37Yhtg0iQq">
     <img src="https://img.shields.io/badge/Official%20Support-WhatsApp-18181B?style=for-the-badge&logo=whatsapp&logoColor=white" alt="Official WhatsApp Support" />
   </a>
 </p>
