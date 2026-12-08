@@ -64,9 +64,9 @@ The application does not require a separate Python module, a third-party Python 
 
 ### Security Documentation Alignment
 - Added pre-action cross-references in `SECURITY.md` to the backup/export, remote-interface, and addon-permission tables.
-- Corrected webhook subscription details against the v1.0.7 source snapshot rather than inferring unsupported wildcard or suffix syntax.
+- Corrected webhook subscription details against the current engine behavior (unchanged functionally from v1.0.7) rather than inferring unsupported wildcard or suffix syntax.
 
-**Documentation scope:** This is a documentation-only revision. The supplied `customdb.sh` was inspected without modification and reports `APP_VERSION="1.0.7"`; no v1.0.8 executable was generated or changed as part of this documentation task.
+**Documentation scope:** This is a documentation-focused release. Functional engine logic remains unchanged from v1.0.7; `customdb.sh` (`APP_VERSION="1.0.8"`) was updated solely for version alignment and documentation consistency.
 
 ---
 ## Overview
@@ -180,7 +180,7 @@ cdbm --db crm --exec "backup nightly"
 cdbm --db crm --exec "select_from customers --where=status=active --limit=50" --json
 ```
 
-The supplied v1.0.7 source validates lifecycle and non-interactive entrypoints before execution. Do not mix startup-only lifecycle flags with an interactive command or a one-shot database command.
+The current v1.0.8 engine (whose functional logic remains unchanged from v1.0.7) validates lifecycle and non-interactive entrypoints before execution. Do not mix startup-only lifecycle flags with an interactive command or a one-shot database command.
 
 ## Getting Started
 
@@ -509,7 +509,7 @@ The package keeps the same JSON envelope and fields used by previous releases. N
   "addon_id": "audit-exporter",
   "name": "Audit Exporter",
   "version": "1.0.0",
-  "min_cdbm_version": "1.0.7",
+  "min_cdbm_version": "1.0.8",
   "description": "Exports selected audit data for downstream review.",
   "permissions": ["addon.cli", "database.read"],
   "entrypoint": "main",
@@ -624,7 +624,7 @@ Before `addon_start` runs an addon, the engine prints the addon identity, runtim
 
 For addons that call `cli.open(default_db)`, static analysis of the native program is performed before initialization. The engine verifies that the requested default database exists, displays a highlighted warning naming the addon and database, and asks for explicit consent. Declining cancels initialization and leaves the previous database context unchanged.
 
-In the v1.0.7 source baseline, an addon declaring `addon.cli` is launched in a separate terminal emulator process. Supported launchers are detected from the available terminal environment; an active tmux session is used as a fallback. The main `cdbm` prompt is not replaced by the addon prompt. If no separate terminal launcher is available, `addon_start` returns an error instead of taking over the current terminal.
+In the current v1.0.8 engine (whose functional logic remains unchanged from v1.0.7), an addon declaring `addon.cli` is launched in a separate terminal emulator process. Supported launchers are detected from the available terminal environment; an active tmux session is used as a fallback. The main `cdbm` prompt is not replaced by the addon prompt. If no separate terminal launcher is available, `addon_start` returns an error instead of taking over the current terminal.
 
 The addon sub-CLI exposes only `use <db>`, `clear`, `help`, and `exit` / `quit` as built-in commands. Addons may register native command handlers with `cli.register_command()` and replace the displayed help text with `cli.set_help()`. The addon prompt manages its own input lifecycle; addon authors do not need to implement the terminal input loop.
 
@@ -815,6 +815,6 @@ The official release package consists exclusively of:
 - `releases/v1.0.8/README.md`
 - `releases/v1.0.8/SECURITY.md`
 
-This documentation update was prepared from a read-only v1.0.7 source snapshot. The supplied executable reports `APP_VERSION="1.0.7"`; this documentation-only task did not modify or generate a v1.0.8 executable. The package listing above defines the official release contents; no additional public release artifact is specified here.
+This documentation update aligns the documentation with the current engine behavior, whose functional logic remains unchanged from v1.0.7, while `customdb.sh` (`APP_VERSION="1.0.8"`) was updated solely for version alignment and consistency. The package listing above defines the official release contents; no additional public release artifact is specified here.
 
 See the [v1.0.8 GitHub release](https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/releases/tag/v1.0.8) for the published release information.
