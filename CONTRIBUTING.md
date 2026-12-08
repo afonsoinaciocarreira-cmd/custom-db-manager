@@ -306,7 +306,8 @@ This process is mandatory for all code contributions. It exists to protect the a
 ---
 
 <p align="center">
-  <a href="https://discord.gg/Sve6MJg">
-    <img src="https://img.shields.io/badge/Official%20Support-Discord-18181B?style=for-the-badge&logo=discord&logoColor=white" alt="Official Discord Support" />
+  <a href="SEU_LINK_DO_WHATSAPP">
+    <img src="https://img.shields.io/badge/Official%20Support-WhatsApp-18181B?style=for-the-badge&logo=whatsapp&logoColor=white" alt="Official WhatsApp Support" />
   </a>
 </p>
+
