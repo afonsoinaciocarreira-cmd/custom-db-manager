@@ -286,10 +286,10 @@ Serious security violations, malicious submissions, deliberate abuse, or attempt
 
 ## 11. Questions and Support Before Submission
 
-If anything in these rules is unclear, do not guess and do not submit code based on an assumption. Contact the company's support team by email or through the official Discord server **before making the change or opening the pull request**. This is the expected way to clarify requirements and avoid violating a rule unintentionally.
+If anything in these rules is unclear, do not guess and do not submit code based on an assumption. Contact the company's support team by email or through the official WhatsApp channel **before making the change or opening the pull request**. This is the expected way to clarify requirements and avoid violating a rule unintentionally.
 
 Email: [afonso.inacio.carreira@gmail.com](mailto:afonso.inacio.carreira@gmail.com)  
-Discord: [Official Custom DB Manager community and support server](https://discord.gg/Sve6MJg)
+WhatsApp: [Official Custom DB Manager community and support](SEU_LINK_DO_WHATSAPP)
 
 When requesting guidance, describe the intended change, the affected part of the application, the tests you plan to run, and any uncertainty about the rules. Never send passwords, API keys, private keys, production records, or other confidential data to support channels.
 
