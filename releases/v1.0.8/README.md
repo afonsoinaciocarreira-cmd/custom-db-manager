@@ -14,6 +14,7 @@ It provides file-based databases, interactive administration, an optional HTTP A
 The application does not require a separate Python module, a third-party Python package, a hosted control plane, or a database server process for local storage.
 
 **Repository:** [afonsoinaciocarreira-cmd/custom-db-manager](https://github.com/afonsoinaciocarreira-cmd/custom-db-manager)
+
 **Release:** [v1.0.8](https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/releases/tag/v1.0.8)
 
 ---
