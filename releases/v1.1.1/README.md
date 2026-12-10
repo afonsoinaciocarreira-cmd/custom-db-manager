@@ -1,6 +1,7 @@
 # Custom DB Manager
 
 **Version 1.1.1 — Native Addon CLI, Advanced Data Constraints & Security Operations Edition**
+
 [![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/releases/tag/v1.1.1)
 [![Runtime](https://img.shields.io/badge/runtime-Bash%20%2B%20Python-3776AB.svg)](https://www.gnu.org/software/bash/)
 [![Architecture](https://img.shields.io/badge/architecture-single--file-success.svg)](#architecture)
