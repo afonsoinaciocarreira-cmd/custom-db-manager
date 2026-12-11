@@ -3627,7 +3627,8 @@ class cdbm_protect_guard:
         canonical_digest = str(canonical.get("sha256", ""))
         canonical_size = int(canonical.get("size", -1))
         for rel, candidate in list(current.items()):
-            if rel in {"@root", core_rel} or not isinstance(candidate, dict):
+            if rel in {"@root", core_rel, self._relative(SHELL_SCRIPT.resolve(strict=False))} or not isinstance(candidate, dict):
+
                 continue
             previous = self.entries.get(rel)
             changed = (self._content_signature(previous) != self._content_signature(candidate)
