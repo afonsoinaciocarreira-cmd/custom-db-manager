@@ -2980,6 +2980,8 @@ class cdbm_protect_guard:
                 core_rel = core_path.relative_to(PROJECT_ROOT).as_posix()
                 if core_rel and core_rel != ".":
                     self.core_executable_rel = core_rel
+            elif (PROJECT_ROOT / "customdb.sh").exists():
+                self.core_executable_rel = "customdb.sh"
         except (OSError, ValueError):
             self.core_executable_rel = None
         self._ledger_offset = 0
@@ -3626,9 +3628,12 @@ class cdbm_protect_guard:
         removed: list[str] = []
         canonical_digest = str(canonical.get("sha256", ""))
         canonical_size = int(canonical.get("size", -1))
+        try:
+            running_rel = self._relative(SHELL_SCRIPT.resolve(strict=False))
+        except ValueError:
+            running_rel = None
         for rel, candidate in list(current.items()):
-            if rel in {"@root", core_rel, self._relative(SHELL_SCRIPT.resolve(strict=False))} or not isinstance(candidate, dict):
-
+            if rel in {"@root", core_rel, running_rel} or not isinstance(candidate, dict):
                 continue
             previous = self.entries.get(rel)
             changed = (self._content_signature(previous) != self._content_signature(candidate)
@@ -3883,7 +3888,9 @@ class cdbm_protect_guard:
             protected_paths = {str(item.get("path")) for item in self.queue}
             restore_paths = [rel for rel in changes if rel not in authorized_paths and rel not in protected_paths]
             restore_existing = [rel for rel in restore_paths if self.entries.get(rel) is not None]
-            restore_missing = [rel for rel in restore_paths if self.entries.get(rel) is None]
+            protected_core = {x for x in (self.core_executable_rel, self._relative(SHELL_SCRIPT.resolve(strict=False)) if SHELL_SCRIPT.resolve(strict=False).is_relative_to(PROJECT_ROOT) else None) if x}
+            restore_missing = [rel for rel in restore_paths if self.entries.get(rel) is None and rel not in protected_core]
+
             for rel in sorted(restore_existing, key=lambda x: (x.count("/"), x)):
                 canonical_entry = self.entries.get(rel)
                 self._restore_entry(rel, canonical_entry)
