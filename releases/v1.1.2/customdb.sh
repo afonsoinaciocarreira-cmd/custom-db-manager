@@ -1245,7 +1245,7 @@ INTERCHANGE_FORMAT = "custom-db-manager-interchange"
 INTERCHANGE_VERSION = 1
 MAX_IMPORT_BYTES = 256 * 1024 * 1024
 MAX_IMPORT_ROWS = 1_000_000
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 CDBM_ADDON_FORMAT = "custom-db-manager-addon"
 CDBM_ADDON_FORMAT_VERSION = 1
 CDBM_ADDON_CATALOG_API = "https://api.github.com/repos/afonsoinaciocarreira-cmd/custom-db-manager/contents/addons"
@@ -10668,7 +10668,7 @@ def cdbm_compiler_build_command(args: list[str]) -> int:
     parser.add_argument("--description", required=True)
     parser.add_argument("--permissions", default="bot.worker,database.describe")
     parser.add_argument("--entrypoint", default="main")
-    parser.add_argument("--min-cdbm-version", default="1.1.1")
+    parser.add_argument("--min-cdbm-version", default="1.1.2")
     parser.add_argument("--output", default="")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="Validate and report the build without writing package files")
