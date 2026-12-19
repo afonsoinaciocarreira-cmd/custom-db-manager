@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions
+    url: https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/discussions
+    about: Ask questions, discuss architecture, or share ideas.
+  - name: Security Policy
+    url: https://github.com/afonsoinaciocarreira-cmd/custom-db-manager/security/policy
+    about: Review the security policy before reporting security issues.
